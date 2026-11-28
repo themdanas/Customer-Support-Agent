@@ -5,6 +5,16 @@ from psycopg_pool import ConnectionPool
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.checkpoint.postgres import PostgresSaver
+from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
+
+_CHECKPOINT_TYPES = [
+    ("src.agent.state", name)
+    for name in (
+        "ActionResult", "ActionType", "ApprovalDecision", "ConversationStatus",
+        "EscalationPriority", "EscalationRecord", "OrderRecord", "OrderStatus",
+        "PolicyChunk", "ReasonerDecision", "StepLog",
+    )
+] + [("src.agent.tools.policy_rag.vector_store", "PolicyChunk")]
 
 _POOL: Optional[ConnectionPool] = None
 _CHECKPOINTER: Optional[BaseCheckpointSaver] = None
@@ -53,10 +63,11 @@ def get_checkpointer(
     if _CHECKPOINTER is not None and not force_refresh:
         return _CHECKPOINTER
 
+    serializer = JsonPlusSerializer(allowed_msgpack_modules=_CHECKPOINT_TYPES)
     if use_postgres:
         try:
             pool = get_connection_pool(database_url)
-            saver = PostgresSaver(pool)
+            saver = PostgresSaver(pool, serde=serializer)
             saver.setup()
             _CHECKPOINTER = saver
             return _CHECKPOINTER
@@ -64,7 +75,7 @@ def get_checkpointer(
             # Fall back to MemorySaver for resilient execution (e.g. offline testing)
             pass
 
-    _CHECKPOINTER = MemorySaver()
+    _CHECKPOINTER = MemorySaver(serde=serializer)
     return _CHECKPOINTER
 
 def get_thread_config(thread_id: str) -> dict:

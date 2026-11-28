@@ -9,9 +9,9 @@ Evaluates:
   4. Turn & Node Latency Metrics (Mean, P50, P95, Max in ms)
 
 Usage:
-  python src/evals/run_evals.py                # Runs against live GroqLLMClient (if GROQ_API_KEY set)
-  python src/evals/run_evals.py --mock         # Runs against deterministic MockLLMClient
-  python src/evals/run_evals.py --delay 1.5    # Adds 1.5s delay between turns for Groq rate limits
+  python eval/run_evals.py                # Runs against live GroqLLMClient (if GROQ_API_KEY set)
+  python eval/run_evals.py --mock         # Runs against deterministic MockLLMClient
+  python eval/run_evals.py --delay 1.5    # Adds 1.5s delay between turns for Groq rate limits
 """
 from __future__ import annotations
 import argparse
@@ -26,11 +26,12 @@ from typing import Any, Optional
 from unittest.mock import patch
 
 # Ensure project root is on sys.path
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from langgraph.checkpoint.memory import MemorySaver
+from src.agent.action import TOOL_REGISTRY
 from src.agent.graph import build_graph
 from src.agent.llm_client import get_llm_client, MockLLMClient
 from src.agent.persistence import get_thread_config
@@ -226,6 +227,34 @@ def _sandbox_most_recent_order(customer_id: str) -> Optional[OrderRecord]:
     return None
 
 
+def _simulated_refund(order_id: str, amount: float, reason: str = "") -> dict:
+    from src.agent.tools.order_tools import AUTO_APPROVE_MAX_AMOUNT, AUTO_APPROVE_MAX_RATIO
+
+    pending = amount > AUTO_APPROVE_MAX_AMOUNT or amount > GOLDEN_ORDERS[order_id].total_amount * AUTO_APPROVE_MAX_RATIO
+    return ActionResult(
+        tool_name="initiate_refund",
+        success=True,
+        output="Simulated refund request recorded.",
+        requires_escalation=pending,
+        escalation_reason="Refund exceeds automatic approval limits." if pending else None,
+    ).model_dump()
+
+
+def _simulated_damage_claim(order_id: str, **kwargs) -> dict:
+    return ActionResult(
+        tool_name="report_damaged_item", success=True, output="Simulated damage claim recorded."
+    ).model_dump()
+
+
+def _simulated_address_change(order_id: str, new_address: str) -> dict:
+    pending = GOLDEN_ORDERS[order_id].status == OrderStatus.PENDING
+    return ActionResult(
+        tool_name="change_shipping_address",
+        success=pending,
+        output="Simulated address change." if pending else "The order has already shipped.",
+    ).model_dump()
+
+
 # =====================================================================
 # 4. EVALUATION RUNNER & SCORER
 # =====================================================================
@@ -281,9 +310,21 @@ def run_evaluation(use_mock: bool = False, delay_sec: float = 0.5) -> dict:
     scenario_results = []
 
     # Patch retrieval DB lookups with our deterministic GOLDEN_ORDERS sandbox
-    with patch("src.agent.retrieval.check_order_status", side_effect=_sandbox_check_order_status), \
-         patch("src.agent.retrieval.most_recent_order_for_customer", side_effect=_sandbox_most_recent_order), \
-         patch("src.agent.tools.order_tools.check_order_status", side_effect=_sandbox_check_order_status):
+    with (
+        patch("src.agent.retrieval.check_order_status", side_effect=_sandbox_check_order_status),
+        patch("src.agent.retrieval.most_recent_order_for_customer", side_effect=_sandbox_most_recent_order),
+        patch("src.agent.action.check_order_status", side_effect=_sandbox_check_order_status),
+        patch("src.agent.tools.customer_tools.get_ticket_count_for_order", return_value=0),
+        patch("src.agent.tools.customer_tools.get_customer_profile", return_value=None),
+        patch("src.agent.human_approval.record_escalation_in_db", return_value=None),
+        patch.dict(TOOL_REGISTRY, {
+            "check_order_status": _sandbox_check_order_status,
+            "initiate_refund": _simulated_refund,
+            "intiate_refund": _simulated_refund,
+            "report_damaged_item": _simulated_damage_claim,
+            "change_shipping_address": _simulated_address_change,
+        }, clear=True),
+    ):
 
         for scenario in EVAL_SCENARIOS:
             checkpointer = MemorySaver()
@@ -292,7 +333,6 @@ def run_evaluation(use_mock: bool = False, delay_sec: float = 0.5) -> dict:
             config = get_thread_config(thread_id)
 
             print(f"\n▶ [{scenario['id']}] {scenario['name']}")
-            messages = []
             scenario_passed = True
             turn_logs = []
 
@@ -305,12 +345,10 @@ def run_evaluation(use_mock: bool = False, delay_sec: float = 0.5) -> dict:
                 msg_entry = {"role": "user", "content": user_content}
                 if img:
                     msg_entry["image_source"] = img
-                messages.append(msg_entry)
-
                 state_input: dict[str, Any] = {
                     "conversation_id": thread_id,
                     "customer_id": scenario["customer_id"],
-                    "messages": messages,
+                    "messages": [msg_entry],
                 }
                 if img:
                     state_input["image_source"] = img
@@ -324,12 +362,6 @@ def run_evaluation(use_mock: bool = False, delay_sec: float = 0.5) -> dict:
                     result = {}
                 elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
                 turn_latencies_ms.append(elapsed_ms)
-
-                # Sync messages from graph state
-                if result.get("messages"):
-                    messages = list(result["messages"])
-                elif result.get("final_response"):
-                    messages.append({"role": "assistant", "content": result["final_response"]})
 
                 # Collect per-node trace latencies
                 for step in (result.get("trace") or [])[-6:]:
@@ -345,7 +377,9 @@ def run_evaluation(use_mock: bool = False, delay_sec: float = 0.5) -> dict:
                 actual_order_id = _extract_order_id_from_state(result.get("order_context"))
                 actual_img = result.get("image_source")
                 actual_intent = result.get("intent")
-                actual_status = result.get("status")
+                actual_status = (
+                    ConversationStatus.PENDING_APPROVAL if result.get("__interrupt__") else result.get("status")
+                )
                 final_resp = result.get("final_response") or ""
                 decision = result.get("decision")
                 actual_action_type = getattr(decision, "action_type", None) if decision else None

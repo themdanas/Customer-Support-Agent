@@ -7,6 +7,7 @@ approval workflows in real time.
 """
 from __future__ import annotations
 import sys
+import os
 import re
 import shlex
 import uuid
@@ -23,6 +24,8 @@ from src.agent.llm_client import get_llm_client
 from src.agent.persistence import get_checkpointer, get_thread_config, close_connection_pool
 from src.agent.human_approval import resume_approval
 from src.agent.state import ConversationStatus
+from src.agent.tools.customer_tools import get_customer_profile
+from src.agent.tools.order_tools import UUID_DASH_TRANSLATION, UUID_RE
 
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"}
 
@@ -148,12 +151,16 @@ def main():
     app = build_graph(llm, checkpointer=checkpointer)
 
     conversation_id = f"conv-{uuid.uuid4().hex[:8]}"
-    customer_id = f"cust-{uuid.uuid4().hex[:8]}"
+    customer_id = os.environ.get("SUPPORT_AGENT_CUSTOMER_ID", "").strip() or None
     config = get_thread_config(conversation_id)
 
     messages = []
+    trace_offset = 0
     last_assistant_response = ""
+    pending_order_message = None
     print(f"Session started. Thread ID: {conversation_id} | Customer ID: {customer_id}\n")
+    if not customer_id:
+        print("For tracking or refunds, select your local demo account with /customer <customer UUID>.")
 
     try:
         while True:
@@ -162,7 +169,8 @@ def main():
                 print("💡 [Tip: Attach your photo with '/image <path_or_url>' or paste the file path directly]")
 
             try:
-                user_input = input("Customer: ").strip()
+                prompt = "Customer UUID: " if pending_order_message else "Customer: "
+                user_input = input(prompt).strip()
             except (KeyboardInterrupt, EOFError):
                 print("\nExiting session. Goodbye!")
                 break
@@ -172,20 +180,52 @@ def main():
             if user_input.lower() in ("exit", "quit"):
                 print("Exiting session. Goodbye!")
                 break
+            account_prefix = re.match(r"^(?:/customer(?:\s+|$)|customer[_ ]id\s*:\s*)", user_input, re.I)
+            account_value = user_input[account_prefix.end():] if account_prefix else user_input
+            account_uuid = UUID_RE.fullmatch(account_value.translate(UUID_DASH_TRANSLATION).strip().rstrip("."))
+            resumed_message = None
+            if account_prefix or (pending_order_message and account_uuid):
+                if not account_uuid:
+                    print("Usage: /customer <customer UUID from the local database>")
+                    continue
+                selected_customer = account_uuid.group().lower()
+                if customer_id and selected_customer != customer_id.lower():
+                    print("Start a new CLI session to switch customer accounts.")
+                    continue
+                try:
+                    profile = get_customer_profile(selected_customer)
+                except Exception:
+                    print("Could not reach the customer database. Please try again.")
+                    continue
+                if profile is None:
+                    print("That UUID does not match a local demo customer. Please enter a customer UUID.")
+                    continue
+                customer_id = selected_customer
+                print(f"Local demo customer selected: {customer_id}")
+                if pending_order_message is None:
+                    continue
+                resumed_message = pending_order_message
+                pending_order_message = None
             if user_input.lower() in ("/help", "help"):
                 print("\n📖 Supported Commands & Tips:")
                 print("  /image <path_or_url> [message] - Attach an image (e.g. photo of damaged item)")
                 print("  /image                         - Interactively prompt for an image path/URL")
+                print("  /customer <customer UUID>      - Select the local demo account")
                 print("  /help                          - Show this help menu")
                 print("  exit / quit                    - End the support session")
                 print("  You can also paste a file path (or drag & drop from Finder) or URL directly.\n")
                 continue
 
-            user_text, image_source = parse_user_cli_input(user_input)
+            user_text, image_source = (
+                (resumed_message["content"], resumed_message.get("image_source"))
+                if resumed_message else parse_user_cli_input(user_input)
+            )
             if not user_text and not image_source:
                 continue
 
-            if image_source:
+            if resumed_message:
+                user_content = user_text
+            elif image_source:
                 # Check local file existence if not a remote URL
                 if not image_source.startswith(("http://", "https://", "data:")):
                     p = Path(image_source).expanduser()
@@ -229,14 +269,14 @@ def main():
             trace = result.get("trace", [])
             if trace:
                 print("\n--- Execution Trace ---")
-                for log in trace[-6:]:
+                for log in trace[trace_offset:]:
                     print(format_trace_step(log))
                 print("-----------------------")
 
             status = result.get("status")
 
             # Handle Human-in-the-Loop interrupt
-            if status == ConversationStatus.PENDING_APPROVAL:
+            if result.get("__interrupt__") or status == ConversationStatus.PENDING_APPROVAL:
                 action_result = result.get("action_result")
                 reason = getattr(action_result, "escalation_reason", "High-risk action requires review.")
                 print(f"\n[⚠️ ESCALATION] Request paused for supervisor review: {reason}")
@@ -259,6 +299,9 @@ def main():
                 )
                 print("[✅ Resumed] Graph resumed with supervisor decision.")
 
+            trace_offset = len(result.get("trace", []))
+            if not customer_id and result.get("order_lookup_id") and result.get("order_lookup_error"):
+                pending_order_message = new_user_msg
             final_response = (
                 result.get("final_response")
                 or "I apologize, but I am unable to process your request."

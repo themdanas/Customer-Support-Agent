@@ -1,5 +1,4 @@
 from __future__ import annotations
-import os
 from pathlib import Path
 from typing import Optional, Any
 
@@ -45,12 +44,9 @@ def _get_order_status_from_record(order: Any) -> Optional[str]:
     return getattr(status, "value", str(status)) if status else None
 
 
-ORDER_INTENTS = {
-    "order_status",
-    "refund_request",
-    "shipping_question",
-    "general_question",
-}
+def order_belongs_to_customer(order: Any, customer_id: Optional[str]) -> bool:
+    owner = order.get("customer_id") if isinstance(order, dict) else getattr(order, "customer_id", None)
+    return bool(customer_id and owner and str(owner).lower() == str(customer_id).lower())
 
 
 @with_logging("retrieval")
@@ -72,12 +68,17 @@ def retrieval_node(state: dict) -> dict:
 
     # 1. Order Context Retrieval
     explicit_order_id = extract_order_id(last_message) if last_message else None
-    pinned_order_id = _get_order_id_from_record(existing_order)
+    verified_order_id = _get_order_id_from_record(existing_order)
+    pinned_order_id = state.get("order_lookup_id") or verified_order_id
+    image_source = state.get("image_source")
+    if explicit_order_id and pinned_order_id and explicit_order_id != pinned_order_id.lower():
+        # A previous order's attachment cannot be evidence for the new target.
+        image_source = last_msg_obj.get("image_source") if isinstance(last_msg_obj, dict) else None
 
-    # Search backwards through earlier conversation messages if no order id in current message
+    # Retry the customer's last explicit target after an unsuccessful lookup.
     if not explicit_order_id and not pinned_order_id and messages:
         for prev in reversed(messages[:-1]):
-            prev_content = prev.get("content", "") if isinstance(prev, dict) else ""
+            prev_content = prev.get("content", "") if isinstance(prev, dict) and prev.get("role") == "user" else ""
             extracted = extract_order_id(prev_content)
             if extracted:
                 explicit_order_id = extracted
@@ -85,23 +86,28 @@ def retrieval_node(state: dict) -> dict:
 
     target_order_id = explicit_order_id or pinned_order_id
     order = None
+    lookup_error = None
 
     if target_order_id:
-        try:
-            order = check_order_status(target_order_id)
-        except Exception:
-            order = None
-
-        # If DB lookup fails or is unavailable (e.g. mock order or offline test), preserve existing order
-        if order is None and existing_order is not None:
-            order = existing_order
+        if not customer_id:
+            lookup_error = "Please select a customer account before I can verify this order."
+        else:
+            try:
+                order = check_order_status(target_order_id)
+            except Exception:
+                lookup_error = "I couldn't reach the order database. Please try again shortly."
+            if not lookup_error and not order_belongs_to_customer(order, customer_id):
+                lookup_error = "I couldn't verify the supplied order ID for this account. Please check that you're using the account and order ID from the same order."
 
     # Fallback to customer's most recent order when intent implies an order inquiry
-    if order is None and not explicit_order_id and intent in ("order_status", "refund_request") and customer_id:
+    if not target_order_id and intent in ("order_status", "refund_request") and customer_id:
         try:
             order = most_recent_order_for_customer(customer_id)
         except Exception:
             order = None
+
+    if not order_belongs_to_customer(order, customer_id):
+        order = None
 
     # 2. Contact History and Customer Profile Enrichment
     resolved_order_id = _get_order_id_from_record(order)
@@ -111,9 +117,8 @@ def retrieval_node(state: dict) -> dict:
             from src.agent.tools.customer_tools import get_ticket_count_for_order
             ticket_count = get_ticket_count_for_order(resolved_order_id)
         except Exception:
-            ticket_count = state.get("ticket_count") or 0
-    else:
-        ticket_count = state.get("ticket_count") or 0
+            if resolved_order_id == verified_order_id:
+                ticket_count = state.get("ticket_count") or 0
 
     customer_profile = state.get("customer_profile")
     if customer_profile is None and customer_id:
@@ -148,6 +153,9 @@ def retrieval_node(state: dict) -> dict:
     return {
         **state,
         "order_context": order,
+        "order_lookup_id": (target_order_id or resolved_order_id),
+        "order_lookup_error": lookup_error,
+        "image_source": image_source,
         "ticket_count": ticket_count,
         "customer_profile": customer_profile,
         "policy_context": policy_context,

@@ -1,6 +1,8 @@
 from __future__ import annotations
 import os
 import uuid
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 import pytest
 import psycopg2
 import psycopg2.extras
@@ -126,4 +128,34 @@ def test_escalated_refund_is_persisted_as_requested_not_processed(db_conn):
     row = cur.fetchone()
     assert row["status"] == "requested"
     assert row["processed_at"] is None
- 
+
+
+@pytest.mark.parametrize("amount", [20.0, 150.0])
+def test_duplicate_refund_requests_are_atomic(db_conn, amount):
+    order_id = make_order(db_conn, total_amount=500.00)
+    barrier = Barrier(2)
+
+    def request_refund():
+        barrier.wait(timeout=5)
+        return initiate_refund(order_id, amount)
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first = executor.submit(request_refund)
+        second = executor.submit(request_refund)
+        results = [first.result(), second.result()]
+
+    assert sum(result["success"] for result in results) == 1
+    retry = initiate_refund(order_id, amount)
+    assert not retry["success"]
+    assert "already exists" in retry["output"]
+    with db_conn.cursor() as cur:
+        cur.execute("SELECT COUNT(*) FROM refunds WHERE order_id = %s", (order_id,))
+        assert cur.fetchone()[0] == 1
+
+
+def test_refunded_order_rejects_new_refund(db_conn):
+    order_id = make_order(db_conn, total_amount=500.00)
+    with db_conn.cursor() as cur:
+        cur.execute("UPDATE orders SET status = 'refunded' WHERE order_id = %s", (order_id,))
+    db_conn.commit()
+    assert not initiate_refund(order_id, 20.00)["success"]

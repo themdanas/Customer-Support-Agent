@@ -53,7 +53,7 @@ def _summarize(state: dict, node_name: str) -> str:
         return f"decision={action_type}"
     if node_name == "action":
         r = state.get("action_result")
-        success = getattr(r, "success", None) or (r.get("success") if isinstance(r, dict) else None)
+        success = r.get("success") if isinstance(r, dict) else getattr(r, "success", None)
         return f"success={success}"
     if node_name == "human_approval":
         appr = state.get("approval_decision")

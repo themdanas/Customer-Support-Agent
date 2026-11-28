@@ -3,6 +3,7 @@ import io
 from pathlib import Path
 from unittest.mock import patch
 from datetime import datetime, timezone
+import pytest
 
 from src.cli import (
     main,
@@ -117,3 +118,57 @@ def test_cli_image_input_interaction(monkeypatch, capsys, tmp_path):
     captured = capsys.readouterr()
     assert "Photo Attached" in captured.out
     assert "Execution Trace" in captured.out
+
+
+@pytest.mark.parametrize("account_format", ["/customer {}", "{}", "customer_id : {}"])
+def test_cli_recovers_order_after_selecting_customer(monkeypatch, capsys, tmp_path, account_format):
+    from datetime import timedelta
+    from langgraph.checkpoint.memory import MemorySaver
+
+    customer_id = "22222222-2222-4222-8222-222222222222"
+    order_id = "11111111-1111-4111-8111-111111111111"
+    img = tmp_path / "evidence.jpg"
+    img.write_bytes(b"fixture")
+    inputs = iter([
+        f"Where is order {order_id.replace('-', '–')}?",
+        order_id,
+        account_format.format(customer_id.replace("-", "–")),
+        "I want a refund for the broken item.",
+        f"/image {img}",
+        "quit",
+    ])
+    monkeypatch.delenv("SUPPORT_AGENT_CUSTOMER_ID", raising=False)
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(inputs))
+    monkeypatch.setattr("src.cli.get_checkpointer", lambda **kwargs: MemorySaver())
+    monkeypatch.setattr("src.cli.get_llm_client", MockLLMClient)
+    monkeypatch.setattr("src.cli.get_customer_profile", lambda customer: {"customer_id": customer} if customer == customer_id else None)
+    order = {
+        "order_id": order_id, "customer_id": customer_id, "status": "delivered",
+        "delivered_at": datetime.now(timezone.utc) - timedelta(days=1),
+    }
+
+    def find_order(requested_id):
+        assert requested_id == order_id
+        return order
+
+    from src.agent.action import TOOL_REGISTRY
+
+    def submit_claim(order_id, photo_provided, image_source, **kwargs):
+        assert order_id == order["order_id"]
+        assert photo_provided and image_source == str(img)
+        return {"tool_name": "report_damaged_item", "success": True, "output": "Damage claim verified."}
+
+    monkeypatch.setattr("src.agent.retrieval.check_order_status", find_order)
+    monkeypatch.setattr("src.agent.action.check_order_status", find_order)
+    monkeypatch.setattr("src.agent.tools.customer_tools.get_ticket_count_for_order", lambda _: 0)
+    monkeypatch.setattr("src.agent.tools.customer_tools.get_customer_profile", lambda _: None)
+    monkeypatch.setitem(TOOL_REGISTRY, "report_damaged_item", submit_claim)
+
+    main()
+
+    output = capsys.readouterr().out
+    assert "select a customer account before I can verify this order" in output
+    assert "does not match a local demo customer" in output
+    assert "Your order is currently 'delivered'" in output
+    assert "Please attach a photo of the damaged item" in output
+    assert "Agent: Damage claim verified." in output

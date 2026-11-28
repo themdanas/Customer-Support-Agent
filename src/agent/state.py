@@ -176,10 +176,12 @@ class AgentState(TypedDict, total=False):
     customer_id: Annotated[str, preserve_if_none]
 
     # Pinned entity state
-    order_context: Annotated[Optional[Any], preserve_if_none]
+    order_lookup_id: Optional[str]
+    order_lookup_error: Optional[str]
+    order_context: Optional[Any]
     customer_profile: Annotated[Optional[dict], preserve_if_none]
     ticket_count: Annotated[Optional[int], preserve_if_none]
-    image_source: Annotated[Optional[str], preserve_if_none]
+    image_source: Optional[str]
 
     # Conversation history
     messages: Annotated[list[dict], append_messages]

@@ -132,6 +132,7 @@ postgres/
 *.backup
 
 # Allow schema/migration SQL if stored intentionally
+!docker/init.sql
 !migrations/**/*.sql
 !database/migrations/**/*.sql
 !db/migrations/**/*.sql
@@ -203,6 +204,7 @@ secrets/
 # ------------------------------------------------------------
 # Project-specific generated files
 # ------------------------------------------------------------
+eval_report.json
 evaluation_results/
 benchmark_results/
 test_results/

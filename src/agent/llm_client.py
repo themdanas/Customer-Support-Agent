@@ -95,7 +95,7 @@ class MockLLMClient(LLMClient):
     ) -> ReasonerDecision:
         # Focus on the latest customer message if wrapped in structured reasoner context
         if "Current Customer Message:" in message:
-            text = message.split("Current Customer Message:")[-1].lower()
+            text = message.rsplit("Current Customer Message:", 1)[-1].strip().lower()
         else:
             text = message.lower()
 
@@ -105,9 +105,23 @@ class MockLLMClient(LLMClient):
                 rationale="Detected angry sentiment or legal threat; escalating per policy.",
             )
 
-        if ("damage" in text or "broken" in text or "defect" in text) and (
-            image_source or "image" in text or "photo" in text
-        ):
+        damage_report = any(word in text for word in ("damage", "broken", "defect", "shattered"))
+        photo_followup = image_source and (
+            text.startswith("[image attached:") or text.strip().startswith("order_id ")
+        )
+        if damage_report or photo_followup:
+            if not order_context:
+                return ReasonerDecision(
+                    action_type=ActionType.ANSWER,
+                    rationale="The photo is attached, but the order is unknown.",
+                    draft_response="Please provide your order ID so I can match the photo to your order.",
+                )
+            if not image_source:
+                return ReasonerDecision(
+                    action_type=ActionType.ANSWER,
+                    rationale="The claim needs photographic evidence.",
+                    draft_response="Please attach a photo of the damaged item so I can review the claim.",
+                )
             resolved_order_id = (
                 order_context.get("order_id")
                 if isinstance(order_context, dict)
@@ -323,6 +337,7 @@ Your role is to reason through customer inquiries strictly according to company 
 
 ### Critical Multi-Turn Memory & Grounding Rules:
 1. **NEVER RE-ASK FOR KNOWN DATA**: If `Customer Order Context` above is not `None`, you ALREADY have the customer's `order_id`, `status`, `total_amount`, and `items`. NEVER ask the customer for their Order ID again. Use the `order_id` from `Customer Order Context` directly in your `tool_args` or `draft_response`.
+   - Report only verified shipping information. If the order context lacks a carrier, tracking number, or delivery estimate, say that information is unavailable.
 2. **CONNECT FOLLOW-UP REPLIES TO PRIOR TURNS**: Read the `Recent Conversation History` in the user prompt carefully.
    - If the customer asked for a refund/address change/damage claim in Turn 1, and in Turn 2 they provide their Order ID or photo, immediately execute the requested `tool_call` now that you have the missing piece.
    - If the customer asks for a refund without specifying a dollar amount, default `amount` to `total_amount` from `Customer Order Context`.

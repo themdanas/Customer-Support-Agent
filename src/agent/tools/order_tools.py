@@ -10,6 +10,7 @@ AUTO_APPROVE_MAX_AMOUNT = 75.00
 AUTO_APPROVE_MAX_RATIO = 0.80
 
 UUID_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+UUID_DASH_TRANSLATION = str.maketrans("‐‑‒–—−", "------")
 
 DEFAULT_DB_URL = "postgresql://postgres:postgres@localhost:5432/support_agent"
 
@@ -19,8 +20,8 @@ def _get_db_conn():
 
 
 def extract_order_id(message: str) -> str | None:
-    match = UUID_RE.search(message)
-    return match.group(0) if match else None
+    match = UUID_RE.search(message.translate(UUID_DASH_TRANSLATION))
+    return match.group(0).lower() if match else None
 
 
 def check_order_status(order_id: str) -> dict | None:
@@ -74,14 +75,35 @@ def initiate_refund(order_id: str, amount: float, reason: str = "") -> dict[str,
     """
     conn = _get_db_conn()
     try:
+        conn.set_session(isolation_level="READ COMMITTED")
         cur = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
-        cur.execute("SELECT total_amount FROM orders WHERE order_id = %s", (order_id,))
+        # Serialize refund requests for this order through the existence check and insert.
+        cur.execute(
+            "SELECT total_amount, status FROM orders WHERE order_id = %s FOR UPDATE",
+            (order_id,),
+        )
         row = cur.fetchone()
         if row is None:
             return {
                 "tool_name": "initiate_refund",
                 "success": False,
                 "output": f"No order found with id {order_id}",
+                "requires_escalation": False,
+            }
+
+        cur.execute(
+            """
+            SELECT 1 FROM refunds
+            WHERE order_id = %s AND status IN ('requested', 'approved', 'processed')
+            LIMIT 1
+            """,
+            (order_id,),
+        )
+        if row["status"] == "refunded" or cur.fetchone():
+            return {
+                "tool_name": "initiate_refund",
+                "success": False,
+                "output": "A refund already exists for this order.",
                 "requires_escalation": False,
             }
 

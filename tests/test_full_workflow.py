@@ -5,6 +5,7 @@ import pytest
 import psycopg2
 import psycopg2.extras
 from langgraph.checkpoint.memory import MemorySaver
+from langgraph.checkpoint.postgres import PostgresSaver
 
 from src.agent.llm_client import LLMClient
 from src.agent.state import ActionType, ReasonerDecision, ConversationStatus
@@ -228,7 +229,8 @@ def test_e2e_journey_damaged_item_multi_turn_with_photo_submission(db_conn, tmp_
     assert "replacement or refund authorized" in turn2_result["final_response"].lower()
 
 
-def test_e2e_journey_multi_turn_refund_preserves_order_context(db_conn):
+@pytest.mark.parametrize("persistent", [False, True])
+def test_e2e_journey_multi_turn_refund_preserves_order_context(db_conn, persistent):
     """
     Test multi-turn context retention across conversation turns:
     - Turn 1: User asks about an order with an Order ID -> Agent responds with status.
@@ -241,7 +243,10 @@ def test_e2e_journey_multi_turn_refund_preserves_order_context(db_conn):
     cust_id, order_id = setup_customer_and_order(db_conn, status="delivered", amount=100.0)
 
     llm = MockLLMClient()
-    app = build_graph(llm, checkpointer=MemorySaver())
+    checkpointer = get_checkpointer(use_postgres=True, force_refresh=True) if persistent else MemorySaver()
+    if persistent:
+        assert isinstance(checkpointer, PostgresSaver)
+    app = build_graph(llm, checkpointer=checkpointer)
 
     thread_id = str(uuid.uuid4())
     config = get_thread_config(thread_id)
@@ -259,25 +264,89 @@ def test_e2e_journey_multi_turn_refund_preserves_order_context(db_conn):
     assert str(turn1_result["order_context"]["order_id"]) == order_id
     assert "delivered" in turn1_result["final_response"].lower()
 
-    # Turn 2: User asks for refund without repeating the Order ID
-    turn2_messages = list(turn1_result["messages"])
-    turn2_messages.append({"role": "user", "content": "Can I get a refund of $20 for it?"})
+    # Turn 2 sends only the new message and relies on the checkpoint.
+    follow_up = {"role": "user", "content": "Can I get a refund of $20 for it?"}
     turn2_state = {
-        "conversation_id": thread_id,
-        "customer_id": cust_id,
-        "messages": turn2_messages,
+        "messages": [follow_up],
     }
 
-    turn2_result = app.invoke(turn2_state, config=config)
+    turn2_result = build_graph(llm, checkpointer=checkpointer).invoke(turn2_state, config=config)
 
     # Context retention assertions
     assert turn2_result["intent"] == "refund_request"
     assert turn2_result.get("order_context") is not None
     assert str(turn2_result["order_context"]["order_id"]) == order_id
+    assert turn2_result["messages"][:-1] == [*turn1_result["messages"], follow_up]
 
     # Financial guardrails & auto-approval assertions
     assert turn2_result["status"] == ConversationStatus.RESOLVED
     assert "refund" in turn2_result["final_response"].lower()
     assert "approved" in turn2_result["final_response"].lower()
     assert "$20.00" in turn2_result["final_response"]
+
+
+def test_failed_order_switch_clears_checkpointed_order_and_photo(db_conn):
+    from src.agent.llm_client import MockLLMClient
+
+    customer_id, owned_order_id = setup_customer_and_order(db_conn, status="shipped")
+    _, other_order_id = setup_customer_and_order(db_conn)
+    app = build_graph(MockLLMClient(), checkpointer=MemorySaver())
+    config = get_thread_config(str(uuid.uuid4()))
+    first = app.invoke(
+        {
+            "customer_id": customer_id,
+            "messages": [{
+                "role": "user",
+                "content": f"Check order {owned_order_id}",
+                "image_source": "old-photo.jpg",
+            }],
+        },
+        config=config,
+    )
+    assert first["order_context"]["order_id"] == owned_order_id
+    assert first["image_source"] == "old-photo.jpg"
+
+    switched = app.invoke(
+        {"messages": [{"role": "user", "content": f"Check order {other_order_id}"}]},
+        config=config,
+    )
+    assert switched["order_context"] is None
+    assert switched["image_source"] is None
+    assert switched["ticket_count"] == 0
+    assert "shipped" not in switched["final_response"]
+
+    follow_up = app.invoke(
+        {"messages": [{"role": "user", "content": "Please refund $20 for it."}]},
+        config=config,
+    )
+    assert follow_up["order_context"] is None
+    assert follow_up["image_source"] is None
+    assert follow_up["action_result"] is None
+    assert "couldn't verify" in follow_up["final_response"]
+    with db_conn.cursor() as cur:
+        cur.execute("SELECT COUNT(*) FROM refunds WHERE order_id IN (%s, %s)", (owned_order_id, other_order_id))
+        assert cur.fetchone()[0] == 0
+
+
+def test_order_tool_rejects_model_target_outside_verified_order(db_conn):
+    customer_id, owned_order_id = setup_customer_and_order(db_conn)
+    _, other_order_id = setup_customer_and_order(db_conn)
+    llm = ScriptedLLMClient("refund_request", ReasonerDecision(
+        action_type=ActionType.TOOL_CALL,
+        rationale="Refund request",
+        tool_name="initiate_refund",
+        tool_args={"order_id": other_order_id, "amount": 20},
+    ))
+    result = build_graph(llm, checkpointer=MemorySaver()).invoke(
+        {
+            "customer_id": customer_id,
+            "messages": [{"role": "user", "content": f"Refund order {owned_order_id}"}],
+        },
+        config=get_thread_config(str(uuid.uuid4())),
+    )
+    assert result["order_context"]["order_id"] == owned_order_id
+    assert not result["action_result"].success
+    with db_conn.cursor() as cur:
+        cur.execute("SELECT COUNT(*) FROM refunds WHERE order_id IN (%s, %s)", (owned_order_id, other_order_id))
+        assert cur.fetchone()[0] == 0
 

@@ -184,6 +184,17 @@ Verify the container is healthy:
 docker compose ps
 ```
 
+Compose applies the checked-in schema to a new PostgreSQL volume. To generate
+synthetic customers, orders, and tickets for a local demo, run:
+
+```bash
+DATABASE_URL=postgresql://postgres:postgres@localhost:5432/support_agent \
+  python data/generate_synthetic_data.py --customers 20 --seed 42
+```
+
+The test suite creates its own fixtures. Point `DATABASE_URL` at an isolated
+database initialized with `docker/init.sql` when running it.
+
 ### Policy RAG Ingestion
 
 Build the vector index from markdown policy documents (`policies/`):
@@ -198,7 +209,18 @@ This produces `policy_index.pkl`, ready for semantic similarity search in `retri
 
 Launch the interactive command-line interface:
 ```bash
-python src/cli.py
+SUPPORT_AGENT_CUSTOMER_ID='your-customer-uuid' python src/cli.py
+```
+
+Use a customer UUID from the local database to access that customer's orders.
+You can also select an account in the CLI with `/customer <customer UUID>`.
+At the `Customer UUID:` prompt, paste the UUID by itself or as `customer_id: <UUID>`.
+The CLI resumes the pending request after you select the account.
+To find the customer UUID for a demo order, run:
+
+```bash
+docker compose exec postgres psql -U postgres -d support_agent \
+  -c "SELECT customer_id, order_id, status FROM orders ORDER BY placed_at DESC LIMIT 10;"
 ```
 
 ### Attaching Photos & Vision Inspection

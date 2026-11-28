@@ -3,19 +3,7 @@ from typing import Optional, Any
 from src.agent.observability.logger import with_logging
 from src.agent.llm_client import LLMClient
 from src.agent.retrieval import _get_order_id_from_record
-
-
-def _resolve_session_image(state: dict, messages: list[dict]) -> Optional[str]:
-    """
-    Finds the active image_source from top-level state or any prior message in the thread
-    so an image uploaded in Turn 1 isn't forgotten when the user provides an Order ID in Turn 2.
-    """
-    if state.get("image_source"):
-        return state["image_source"]
-    for msg in reversed(messages):
-        if isinstance(msg, dict) and msg.get("image_source"):
-            return msg["image_source"]
-    return None
+from src.agent.state import ActionType, ReasonerDecision
 
 
 def _build_reasoner_message(state: dict, messages: list[dict], image_source: Optional[str]) -> str:
@@ -61,8 +49,17 @@ def _build_reasoner_message(state: dict, messages: list[dict], image_source: Opt
 def make_reasoner_node(llm: LLMClient):
     @with_logging("reasoner")
     def reasoner_node(state: dict) -> dict:
+        if state.get("order_lookup_error"):
+            return {
+                **state,
+                "decision": ReasonerDecision(
+                    action_type=ActionType.ANSWER,
+                    rationale="Order verification is required before continuing.",
+                    draft_response=state["order_lookup_error"],
+                ),
+            }
         messages = state.get("messages") or []
-        image_source = _resolve_session_image(state, messages)
+        image_source = state.get("image_source")
         reasoner_input = _build_reasoner_message(state, messages, image_source)
 
         if not image_source and messages:
