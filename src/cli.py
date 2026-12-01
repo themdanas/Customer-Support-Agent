@@ -277,16 +277,23 @@ def main():
 
             # Handle Human-in-the-Loop interrupt
             if result.get("__interrupt__") or status == ConversationStatus.PENDING_APPROVAL:
-                action_result = result.get("action_result")
-                reason = getattr(action_result, "escalation_reason", "High-risk action requires review.")
+                interrupts = result.get("__interrupt__") or ()
+                case = interrupts[0].value if interrupts else {}
+                reason = case.get("reason") or "Supervisor review required."
                 print(f"\n[⚠️ ESCALATION] Request paused for supervisor review: {reason}")
-                
+
                 try:
-                    decision = input("Supervisor Action: (a)pprove / (r)eject? [a/r]: ").strip().lower()
+                    while True:
+                        decision = input("Supervisor action [a/r/quit]: ").strip().lower()
+                        if decision in ("a", "approve", "r", "reject", "exit", "quit"):
+                            break
+                        print("Enter 'a' to approve, 'r' to reject, or 'quit' to leave the case pending.")
                 except (KeyboardInterrupt, EOFError):
                     break
+                if decision in ("exit", "quit"):
+                    break
 
-                approved = decision.startswith("a")
+                approved = decision in ("a", "approve")
                 notes = "Approved via CLI" if approved else "Rejected via CLI"
                 
                 # Resume graph execution with supervisor command
@@ -296,6 +303,7 @@ def main():
                     approved=approved,
                     reviewer="cli_supervisor",
                     notes=notes,
+                    case_id=case.get("case_id"),
                 )
                 print("[✅ Resumed] Graph resumed with supervisor decision.")
 

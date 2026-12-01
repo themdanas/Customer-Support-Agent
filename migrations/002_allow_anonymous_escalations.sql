@@ -1,0 +1,5 @@
+BEGIN;
+
+ALTER TABLE escalations ALTER COLUMN ticket_id DROP NOT NULL;
+
+COMMIT;

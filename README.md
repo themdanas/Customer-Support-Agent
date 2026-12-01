@@ -340,10 +340,11 @@ This project is licensed under the MIT License - see the [LICENSE](LICENSE) file
 
 ### Upgrade an existing PostgreSQL database
 
-Apply the handoff and trace migration before starting the updated agent.
+Apply the handoff and trace migrations before starting the updated agent.
 
 ```sh
 docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U postgres -d support_agent < migrations/001_durable_handoffs.sql
+docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U postgres -d support_agent < migrations/002_allow_anonymous_escalations.sql
 ```
 
 Fresh databases get these changes from `docker/init.sql`. For deployed agents, set

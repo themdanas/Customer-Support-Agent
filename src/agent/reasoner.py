@@ -3,7 +3,9 @@ from typing import Optional, Any
 from src.agent.observability.logger import with_logging
 from src.agent.llm_client import LLMClient
 from src.agent.retrieval import _get_order_id_from_record
-from src.agent.state import ActionType, ReasonerDecision
+from src.agent.state import (
+    ActionType, ConversationStatus, EscalationPriority, EscalationRecord, ReasonerDecision,
+)
 
 
 def _build_reasoner_message(state: dict, messages: list[dict], image_source: Optional[str]) -> str:
@@ -85,6 +87,18 @@ def make_reasoner_node(llm: LLMClient):
                 order_context=state.get("order_context"),
                 policy_context=policy_texts,
             )
+
+        if decision.action_type == ActionType.ESCALATE:
+            return {
+                **state,
+                "decision": decision,
+                "status": ConversationStatus.PENDING_APPROVAL,
+                "escalation": EscalationRecord(
+                    reason=decision.rationale or "Supervisor review requested.",
+                    priority=EscalationPriority.MEDIUM,
+                    source_node="reasoner",
+                ),
+            }
 
         # Return shallow copy of state merged with updated fields for dual-compatibility
         return {
