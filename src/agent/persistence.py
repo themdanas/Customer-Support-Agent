@@ -16,6 +16,10 @@ _CHECKPOINT_TYPES = [
     )
 ] + [("src.agent.tools.policy_rag.vector_store", "PolicyChunk")]
 
+def requires_postgres() -> bool:
+    return os.getenv("SUPPORT_AGENT_REQUIRE_POSTGRES", "").lower() in {"1", "true"}
+
+
 _POOL: Optional[ConnectionPool] = None
 _CHECKPOINTER: Optional[BaseCheckpointSaver] = None
 
@@ -33,7 +37,7 @@ def get_connection_pool(database_url: Optional[str] = None) -> ConnectionPool:
             check=ConnectionPool.check_connection,
             reconnect_timeout=15.0,
             open=True,
-            kwargs={"autocommit": True},
+            kwargs={"autocommit": True, "prepare_threshold": None},
         )
     return _POOL
 
@@ -60,7 +64,14 @@ def get_checkpointer(
     or if connection fails.
     """
     global _CHECKPOINTER
-    if _CHECKPOINTER is not None and not force_refresh:
+    required = requires_postgres()
+    if required and not use_postgres:
+        raise ValueError("PostgreSQL checkpointing is required")
+    if (
+        _CHECKPOINTER is not None
+        and not force_refresh
+        and use_postgres == isinstance(_CHECKPOINTER, PostgresSaver)
+    ):
         return _CHECKPOINTER
 
     serializer = JsonPlusSerializer(allowed_msgpack_modules=_CHECKPOINT_TYPES)
@@ -72,8 +83,8 @@ def get_checkpointer(
             _CHECKPOINTER = saver
             return _CHECKPOINTER
         except Exception:
-            # Fall back to MemorySaver for resilient execution (e.g. offline testing)
-            pass
+            if required:
+                raise
 
     _CHECKPOINTER = MemorySaver(serde=serializer)
     return _CHECKPOINTER

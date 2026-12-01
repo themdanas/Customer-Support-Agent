@@ -132,6 +132,7 @@ class ActionResult(BaseModel):
     output: str
     requires_escalation: bool = False
     escalation_reason: Optional[str] = None
+    refund_id: Optional[str] = None
 
 
 class EscalationPriority(str, Enum):
@@ -192,6 +193,7 @@ class AgentState(TypedDict, total=False):
     decision: Optional[ReasonerDecision]
     action_result: Optional[ActionResult]
     escalation: Optional[EscalationRecord]
+    approval_case_id: Optional[str]
     approval_decision: Optional[ApprovalDecision]
     final_response: Optional[str]
     status: ConversationStatus

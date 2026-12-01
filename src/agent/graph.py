@@ -2,7 +2,9 @@ from __future__ import annotations
 from typing import Optional
 from langgraph.graph import StateGraph, END
 from langgraph.checkpoint.base import BaseCheckpointSaver
+from langgraph.checkpoint.postgres import PostgresSaver
 
+from src.agent.persistence import requires_postgres
 from src.agent.state import AgentState, ActionType
 from src.agent.llm_client import LLMClient
 from src.agent.router import make_router_node
@@ -27,7 +29,12 @@ def route_after_reasoner(state: dict) -> str:
 
 def route_after_action(state: dict) -> str:
     action_result = state.get("action_result")
-    if action_result and getattr(action_result, "requires_escalation", False):
+    requires_escalation = (
+        action_result.get("requires_escalation", False)
+        if isinstance(action_result, dict)
+        else getattr(action_result, "requires_escalation", False)
+    )
+    if requires_escalation:
         return "human_approval"
     return "response_builder"
 
@@ -36,6 +43,9 @@ def build_graph(
     llm: LLMClient,
     checkpointer: Optional[BaseCheckpointSaver] = None,
 ):
+    if requires_postgres() and not isinstance(checkpointer, PostgresSaver):
+        raise ValueError("PostgreSQL checkpointing is required")
+
     graph = StateGraph(AgentState)
 
     graph.add_node("router", make_router_node(llm))

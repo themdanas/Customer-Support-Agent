@@ -84,6 +84,7 @@ def make_router_node(llm: LLMClient):
             "action_result": None,
             "escalation": None,
             "approval_decision": None,
+            "approval_case_id": None,
             "final_response": None,
         }
 

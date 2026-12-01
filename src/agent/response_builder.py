@@ -48,8 +48,10 @@ def response_builder_node(state: dict) -> dict:
     if approval:
         approved = _get_val(approval, "approved", False)
         if approved:
-            extra = _get_val(action_result, "output", "") if action_result else ""
-            msg = f"Your request has been approved and processed. {extra}".strip()
+            if action_result and _get_val(action_result, "refund_id"):
+                msg = "Your refund request has been approved by the supervisor."
+            else:
+                msg = "Your request has been reviewed and approved."
             return _finalize(state, msg, ConversationStatus.RESOLVED)
         else:
             reason = _get_val(approval, "reason") or "Policy limit exceeded"

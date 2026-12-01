@@ -30,11 +30,10 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from langgraph.checkpoint.memory import MemorySaver
 from src.agent.action import TOOL_REGISTRY
 from src.agent.graph import build_graph
 from src.agent.llm_client import get_llm_client, MockLLMClient
-from src.agent.persistence import get_thread_config
+from src.agent.persistence import get_checkpointer, get_thread_config
 from src.agent.state import (
     ActionResult,
     ActionType,
@@ -317,6 +316,7 @@ def run_evaluation(use_mock: bool = False, delay_sec: float = 0.5) -> dict:
         patch("src.agent.tools.customer_tools.get_ticket_count_for_order", return_value=0),
         patch("src.agent.tools.customer_tools.get_customer_profile", return_value=None),
         patch("src.agent.human_approval.record_escalation_in_db", return_value=None),
+        patch("src.agent.observability.logger.persist_turn_trace"),
         patch.dict(TOOL_REGISTRY, {
             "check_order_status": _sandbox_check_order_status,
             "initiate_refund": _simulated_refund,
@@ -327,7 +327,7 @@ def run_evaluation(use_mock: bool = False, delay_sec: float = 0.5) -> dict:
     ):
 
         for scenario in EVAL_SCENARIOS:
-            checkpointer = MemorySaver()
+            checkpointer = get_checkpointer(use_postgres=False, force_refresh=True)
             app = build_graph(llm, checkpointer=checkpointer)
             thread_id = f"eval-{scenario['id'].lower()}-{uuid.uuid4().hex[:6]}"
             config = get_thread_config(thread_id)

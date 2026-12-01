@@ -1,7 +1,7 @@
 from __future__ import annotations
 from typing import Any
 from src.agent.observability.logger import with_logging
-from src.agent.state import ActionResult, EscalationRecord, EscalationPriority
+from src.agent.state import ActionResult, ConversationStatus, EscalationRecord, EscalationPriority
 from src.agent.retrieval import _get_order_id_from_record, _get_order_status_from_record, order_belongs_to_customer
 from src.agent.tools.order_tools import (
     initiate_refund,
@@ -141,6 +141,7 @@ def action_node(state: dict) -> dict:
     }
 
     if action_result.requires_escalation:
+        updates["status"] = ConversationStatus.PENDING_APPROVAL
         updates["escalation"] = EscalationRecord(
             reason=action_result.escalation_reason or "Tool forced escalation.",
             priority=EscalationPriority.MEDIUM,

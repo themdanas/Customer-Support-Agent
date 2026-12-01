@@ -206,54 +206,55 @@ class GroqLLMClient(LLMClient):
                 "Groq API key not found. Please set GROQ_API_KEY or GROK_API_KEY in your .env file."
             )
 
-        self.client = Groq(api_key=resolved_key)
+        self.client = Groq(api_key=resolved_key, timeout=15.0, max_retries=1)
         self.model = model or os.environ.get("GROQ_MODEL", DEFAULT_MODEL)
-        self._active_model = self.model
 
     def _call_with_fallback(self, **kwargs) -> Any:
-        """
-        Invokes Groq API with automatic fallback for:
-        1. Decommissioned / 404 models (falls back to FALLBACK_MODEL).
-        2. Groq 400 'json_validate_failed' errors (retries with explicit JSON prefill/instruction
-           or falls back to raw text mode so the agent never crashes in production).
-        """
+        """Call Groq with one JSON recovery and one provider failover."""
+        from groq import APITimeoutError
+
+        model = self.model
+        json_retry = False
+        failover_reason = None
+        response = None
         try:
-            return self.client.chat.completions.create(model=self._active_model, **kwargs)
-        except Exception as e:
-            err_msg = str(e)
-            err_lower = err_msg.lower()
-
-            # 1. Handle model availability errors
-            if "model_not_found" in err_lower or "404" in err_lower or "decommissioned" in err_lower:
-                logger.warning(
-                    f"Model '{self._active_model}' is unavailable on Groq. "
-                    f"Falling back to '{FALLBACK_MODEL}'."
-                )
-                self._active_model = FALLBACK_MODEL
-                return self.client.chat.completions.create(model=self._active_model, **kwargs)
-
-            # 2. Handle Groq 400 'json_validate_failed' when user sends short fragments like bare Order IDs
-            if "json_validate_failed" in err_lower or "failed to generate json" in err_lower:
-                logger.warning("Groq json_validate_failed encountered; retrying with strict JSON enforcement.")
-                retry_kwargs = dict(kwargs)
-                # Remove strict server-side validator that throws 400 so we can parse or recover gracefully
-                retry_kwargs.pop("response_format", None)
-                msgs = list(retry_kwargs.get("messages", []))
-                if msgs:
-                    msgs = msgs + [
-                        {
+            while True:
+                try:
+                    response = self.client.chat.completions.create(model=model, **kwargs)
+                    return response
+                except Exception as exc:
+                    status = getattr(exc, "status_code", None)
+                    message = str(exc).lower()
+                    unavailable = "model_not_found" in message or "decommissioned" in message
+                    if model != FALLBACK_MODEL and (
+                        status in (404, 429, 503) or unavailable or isinstance(exc, APITimeoutError)
+                    ):
+                        failover_reason = status or ("model_unavailable" if unavailable else "timeout")
+                        model = FALLBACK_MODEL
+                        continue
+                    if not json_retry and (
+                        "json_validate_failed" in message or "failed to generate json" in message
+                    ):
+                        json_retry = True
+                        kwargs.pop("response_format", None)
+                        kwargs["messages"] = [*kwargs["messages"], {
                             "role": "user",
                             "content": (
-                                "SYSTEM ERROR: Your previous reply was not valid JSON. "
-                                "Output ONLY a raw JSON object starting with '{' and ending with '}' "
-                                "matching the required schema (action_type, rationale, tool_name, tool_args, draft_response)."
+                                "Your previous reply was invalid. Output only a JSON object "
+                                "matching the requested schema."
                             ),
-                        }
-                    ]
-                    retry_kwargs["messages"] = msgs
-                return self.client.chat.completions.create(model=self._active_model, **retry_kwargs)
-
-            raise
+                        }]
+                        continue
+                    raise
+        finally:
+            usage = getattr(response, "usage", None)
+            logger.info(
+                "Groq completion model=%s prompt_tokens=%s completion_tokens=%s "
+                "json_retry=%s failover_reason=%s succeeded=%s",
+                model, getattr(usage, "prompt_tokens", None),
+                getattr(usage, "completion_tokens", None), json_retry,
+                failover_reason, response is not None,
+            )
 
     def classify_intent(self, message: str, labels: list[str]) -> str:
         """Uses Groq to classify message intent into exactly one category."""
