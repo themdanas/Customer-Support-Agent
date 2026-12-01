@@ -110,7 +110,7 @@ CREATE INDEX idx_refunds_ticket_id ON refunds(ticket_id);
 
 CREATE TABLE escalations (
     escalation_id   UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    ticket_id       UUID NOT NULL REFERENCES support_tickets(ticket_id) ON DELETE CASCADE,
+    ticket_id       UUID REFERENCES support_tickets(ticket_id) ON DELETE CASCADE,
     reason          TEXT NOT NULL,
     priority        escalation_priority NOT NULL,
     source_node     escalation_source NOT NULL,

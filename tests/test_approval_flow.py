@@ -6,7 +6,7 @@ import psycopg2
 import psycopg2.extras
 from langgraph.checkpoint.memory import MemorySaver
 
-from src.agent.llm_client import LLMClient
+from src.agent.llm_client import LLMClient, MockLLMClient
 from src.agent.state import ActionType, ReasonerDecision, ConversationStatus
 from src.agent.graph import build_graph
 from src.agent.persistence import close_connection_pool, get_checkpointer, get_thread_config
@@ -235,3 +235,40 @@ def test_postgres_persistence_end_to_end(db_conn):
             (thread_id,),
         )
         assert dict(cur.fetchall())["router"] == 1
+
+@pytest.mark.parametrize("authenticated", [True, False])
+def test_direct_escalation_enters_durable_queue(db_conn, authenticated):
+    customer_id = create_test_order(db_conn, total_amount=100)[0] if authenticated else None
+    thread_id = f"test-direct-review-{uuid.uuid4()}"
+    config = get_thread_config(thread_id)
+    app = build_graph(MockLLMClient(), checkpointer=get_checkpointer(use_postgres=True))
+
+    paused = app.invoke({
+        "conversation_id": thread_id,
+        "customer_id": customer_id,
+        "messages": [{"role": "user", "content": "I am furious and I will sue your company!"}],
+    }, config=config)
+    assert paused["status"] == ConversationStatus.PENDING_APPROVAL
+    case_id = paused["__interrupt__"][0].value["case_id"]
+    with db_conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT e.source_node, e.reason, t.customer_id::text
+            FROM escalations e LEFT JOIN support_tickets t USING (ticket_id)
+            WHERE e.escalation_id = %s AND e.conversation_id = %s
+              AND e.reviewed_at IS NULL AND e.refund_id IS NULL
+            """,
+            (case_id, thread_id),
+        )
+        assert cur.fetchone() == ("reasoner", paused["decision"].rationale, customer_id)
+
+    close_connection_pool()
+    app = build_graph(MockLLMClient(), checkpointer=get_checkpointer(use_postgres=True))
+    reviewed = resume_approval(app, thread_id, True, reviewer="supervisor", case_id=case_id)
+    assert reviewed["status"] == ConversationStatus.RESOLVED
+    with db_conn.cursor() as cur:
+        cur.execute(
+            "SELECT approved FROM escalations WHERE conversation_id = %s",
+            (thread_id,),
+        )
+        assert cur.fetchall() == [(True,)]

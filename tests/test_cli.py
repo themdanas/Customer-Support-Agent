@@ -103,7 +103,8 @@ def test_cli_single_turn_interaction(monkeypatch, capsys):
     captured = capsys.readouterr()
     assert "Execution Trace" in captured.out
     assert "ROUTER" in captured.out
-    assert "Agent:" in captured.out
+    assert "Request paused for supervisor review" in captured.out
+    assert "Graph resumed" not in captured.out
 
 
 def test_cli_image_input_interaction(monkeypatch, capsys, tmp_path):
