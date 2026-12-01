@@ -18,11 +18,11 @@ The six-node LangGraph workflow, CLI, conversation memory, policy retrieval, vis
 
 ### Second PR — Durable handoffs and observability
 
-- [ ] Persist each escalation with a case ID, conversation ID, customer ID, reason, and exact action or refund ID where applicable. Make writes replay-safe across graph interrupt and resume. Fix the mismatch between the escalation source written by the node and the database enum.
-- [ ] Resolve only the specific pending case and action. Record reviewer identity and decision. Report success after the outcome is committed, and treat repeated resolve requests as retries of the same case.
+- [x] Persist each escalation with a case ID, conversation ID, customer ID, reason, and exact action or refund ID where applicable. Make writes replay-safe across graph interrupt and resume. Fix the mismatch between the escalation source written by the node and the database enum.
+- [x] Resolve only the specific pending case and action. Record reviewer identity and decision. Report success after the outcome is committed, and treat repeated resolve requests as retries of the same case.
 - [ ] Reconcile direct escalation routing with the design diagram. Obtain explicit approval before changing graph edges, as required by [agents.md](agents.md).
-- [ ] Persist redacted per-turn execution traces, including interrupted turns. Capture prompt and completion tokens, active model, JSON retries, and provider failovers.
-- [ ] Finish production Postgres checkpoint configuration, including managed pooler compatibility and strict msgpack serialization. Require durable storage in deployed environments and retain in-memory mode for local development and testing.
+- [x] Persist redacted per-turn execution traces, including interrupted turns. Capture prompt and completion tokens, active model, JSON retries, and provider failovers.
+- [x] Finish production Postgres checkpoint configuration, including managed pooler compatibility and strict msgpack serialization. Require durable storage in deployed environments and retain in-memory mode for local development and testing.
 
 **Done when** a pending case survives restart, appears once in storage, and updates only its intended record after review. The Phase A gate is a passing full test suite, a passing offline eval, and six of six live scenarios with no strict msgpack warnings.
 

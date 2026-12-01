@@ -9,7 +9,7 @@ from langgraph.checkpoint.memory import MemorySaver
 from src.agent.llm_client import LLMClient
 from src.agent.state import ActionType, ReasonerDecision, ConversationStatus
 from src.agent.graph import build_graph
-from src.agent.persistence import get_checkpointer, get_thread_config
+from src.agent.persistence import close_connection_pool, get_checkpointer, get_thread_config
 from src.agent.human_approval import resume_approval
 
 
@@ -120,7 +120,7 @@ def test_escalated_refund_flow_pauses_and_resumes_on_approval(db_conn):
 
     assert res2["status"] == ConversationStatus.RESOLVED
     assert res2["approval_decision"].approved is True
-    assert "approved and processed" in res2["final_response"]
+    assert "approved by the supervisor" in res2["final_response"]
 
     # Verify refund in DB is updated to 'approved'
     cur.execute("SELECT status FROM refunds WHERE order_id = %s", (order_id,))
@@ -171,6 +171,14 @@ def test_escalated_refund_flow_rejects_and_informs_customer(db_conn):
 def test_postgres_persistence_end_to_end(db_conn):
     """Validates that checkpoints persist in PostgreSQL and survive distinct app instances."""
     customer_id, order_id = create_test_order(db_conn, total_amount=400.0)
+    with db_conn.cursor() as cur:
+        cur.execute(
+            "INSERT INTO refunds (order_id, amount, status) VALUES (%s, 10, 'rejected') "
+            "RETURNING refund_id::text",
+            (order_id,),
+        )
+        unrelated_refund_id, = cur.fetchone()
+    db_conn.commit()
     llm = ToolMockLLM(refund_amount=120.0, order_id=order_id)
 
     # Use actual PostgreSQL checkpointer
@@ -190,12 +198,40 @@ def test_postgres_persistence_end_to_end(db_conn):
     res1 = app1.invoke(initial_state, config=config)
     assert "__interrupt__" in res1
 
-    # Instantiate a completely NEW graph instance pointing to the same PostgreSQL checkpointer
-    app2 = build_graph(llm, checkpointer=pg_checkpointer)
+    case_id = res1["__interrupt__"][0].value["case_id"]
+    with db_conn.cursor() as cur:
+        cur.execute(
+            "SELECT node_name FROM execution_traces WHERE conversation_id = %s",
+            (thread_id,),
+        )
+        assert {"router", "action", "human_approval"} <= {row[0] for row in cur.fetchall()}
+    close_connection_pool()
+    app2 = build_graph(llm, checkpointer=get_checkpointer(use_postgres=True))
+
+    with pytest.raises(ValueError, match="does not match"):
+        resume_approval(app2, thread_id=thread_id, approved=True, case_id=str(uuid.uuid4()))
 
     # Resume from app2
-    res2 = resume_approval(app2, thread_id=thread_id, approved=True, reviewer="manager_dan")
+    res2 = resume_approval(
+        app2, thread_id=thread_id, approved=True, reviewer="manager_dan", case_id=case_id
+    )
 
     assert res2["status"] == ConversationStatus.RESOLVED
     assert res2["approval_decision"].approved is True
-    assert "approved and processed" in res2["final_response"]
+    assert "approved by the supervisor" in res2["final_response"]
+
+    retry = resume_approval(app2, thread_id=thread_id, approved=False, case_id=case_id)
+    assert retry["approval_decision"] == res2["approval_decision"]
+    with db_conn.cursor() as cur:
+        cur.execute("SELECT status FROM refunds WHERE refund_id = %s", (unrelated_refund_id,))
+        assert cur.fetchone() == ("rejected",)
+        cur.execute(
+            "SELECT escalation_id::text, approved, reviewer FROM escalations WHERE conversation_id = %s",
+            (thread_id,),
+        )
+        assert cur.fetchall() == [(case_id, True, "manager_dan")]
+        cur.execute(
+            "SELECT node_name, count(*) FROM execution_traces WHERE conversation_id = %s GROUP BY node_name",
+            (thread_id,),
+        )
+        assert dict(cur.fetchall())["router"] == 1

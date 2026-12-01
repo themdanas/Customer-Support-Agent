@@ -3,6 +3,9 @@ import time
 import functools
 from datetime import datetime, timezone
 
+from langgraph.errors import GraphInterrupt
+
+from src.agent.observability.tracer import persist_turn_trace
 from src.agent.state import StepLog
 
 def with_logging(node_name: str):
@@ -15,27 +18,25 @@ def with_logging(node_name: str):
             error = None
             try:
                 result = fn(state)
-            except Exception as e:
-                error = str(e)
-                result = state
+            except BaseException as exc:
+                error = type(exc).__name__
+                result = {}
                 raise
             finally:
                 latency_ms = (time.perf_counter() - t0) * 1000
-                # Merge state and result view so _summarize works for both delta and full-state returns
-                combined_view = {**state, **(result if isinstance(result, dict) else {})}
-                output_summary = _summarize(combined_view, node_name)
+                combined_view = {**state, **result}
                 log = StepLog(
                     node_name=node_name,
                     started_at=started,
                     latency_ms=round(latency_ms, 2),
                     input_summary=input_summary,
-                    output_summary=output_summary,
+                    output_summary=_summarize(combined_view, node_name),
                     error=error,
                 )
-                # Copy existing trace list so we never mutate `state["trace"]` in-place via reference aliasing
                 existing_trace = list(result.get("trace") or state.get("trace") or [])
-                existing_trace.append(log)
-                result["trace"] = existing_trace
+                result = {**result, "trace": [*existing_trace, log]}
+                if node_name == "response_builder" or error == GraphInterrupt.__name__:
+                    persist_turn_trace(combined_view.get("conversation_id"), result["trace"])
 
             return result
         return wrapper

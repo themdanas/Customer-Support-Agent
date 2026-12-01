@@ -337,3 +337,15 @@ pytest tests/test_full_workflow.py -v
 ## 📄 License
 
 This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
+
+### Upgrade an existing PostgreSQL database
+
+Apply the handoff and trace migration before starting the updated agent.
+
+```sh
+docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U postgres -d support_agent < migrations/001_durable_handoffs.sql
+```
+
+Fresh databases get these changes from `docker/init.sql`. For deployed agents, set
+`SUPPORT_AGENT_REQUIRE_POSTGRES=true` and `LANGGRAPH_STRICT_MSGPACK=true` to require
+durable checkpoints and enforce the checkpoint serializer allowlist.

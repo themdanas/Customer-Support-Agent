@@ -29,7 +29,7 @@ def test_groq_client_initialization_with_env_key():
         with patch("groq.Groq") as mock_groq:
             client = GroqLLMClient()
             assert client is not None
-            mock_groq.assert_called_once_with(api_key="fake_test_key")
+            mock_groq.assert_called_once_with(api_key="fake_test_key", timeout=15.0, max_retries=1)
 
 
 def test_groq_client_structured_decision_parsing():

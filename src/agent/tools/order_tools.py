@@ -146,6 +146,7 @@ def initiate_refund(order_id: str, amount: float, reason: str = "") -> dict[str,
                 "output": f"Refund of ${amount:.2f} recorded as pending human approval (${total_amount:.2f} total)",
                 "requires_escalation": True,
                 "escalation_reason": "; ".join(reasons),
+                "refund_id": str(refund_id),
             }
     finally:
         conn.close()

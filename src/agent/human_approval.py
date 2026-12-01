@@ -1,169 +1,138 @@
 from __future__ import annotations
-import os
-import psycopg2
-import psycopg2.extras
-from typing import Optional, Any
-from langgraph.types import interrupt, Command
+
+from typing import Any
+from uuid import NAMESPACE_URL, uuid5
+
+from langgraph.types import Command, interrupt
 
 from src.agent.observability.logger import with_logging
-from src.agent.state import (
-    ApprovalDecision,
-    ConversationStatus,
-    EscalationRecord,
-    EscalationPriority,
-)
+from src.agent.persistence import get_connection_pool, get_thread_config, requires_postgres
+from src.agent.state import ActionResult, ApprovalDecision, ConversationStatus, EscalationRecord, StepLog
 
-
-DEFAULT_DB_URL = "postgresql://postgres:postgres@localhost:5432/support_agent"
 
 def record_escalation_in_db(
-    reason: str,
-    priority: str = "medium",
-    source_node: str = "action",
-    customer_id: Optional[str] = None,
-    order_id: Optional[str] = None,
-    database_url: Optional[str] = None,
-) -> Optional[str]:
-    """Records an escalation into the PostgreSQL database if available."""
-    db_url = database_url or os.environ.get("DATABASE_URL", DEFAULT_DB_URL)
-    if not customer_id:
-        return None
+    case_id: str,
+    conversation_id: str,
+    customer_id: str,
+    order_id: str | None,
+    escalation: EscalationRecord,
+    action: ActionResult | None,
+) -> str:
+    """Create a review case once, even when LangGraph replays the interrupt node."""
+    with get_connection_pool().connection(timeout=5) as conn, conn.transaction():
+        conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (case_id,))
+        existing = conn.execute(
+            "SELECT 1 FROM escalations WHERE escalation_id = %s", (case_id,)
+        ).fetchone()
+        if not existing:
+            ticket_id, = conn.execute(
+                """
+                INSERT INTO support_tickets (customer_id, order_id, subject, status)
+                VALUES (%s, %s, 'Supervisor review', 'escalated')
+                RETURNING ticket_id
+                """,
+                (customer_id, order_id),
+            ).fetchone()
+            conn.execute(
+                """
+                INSERT INTO escalations
+                    (escalation_id, ticket_id, conversation_id, reason, priority,
+                     source_node, action_name, refund_id)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                """,
+                (case_id, ticket_id, conversation_id, escalation.reason,
+                 escalation.priority.value, escalation.source_node,
+                 action.tool_name if action else None, action.refund_id if action else None),
+            )
+    return case_id
 
-    try:
-        conn = psycopg2.connect(db_url)
-        cur = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
 
-        # 1. Ensure support ticket exists
-        cur.execute(
+def resolve_case(case_id: str, review: ApprovalDecision) -> ApprovalDecision:
+    """Commit the review, associated refund decision, and ticket closure together."""
+    with get_connection_pool().connection(timeout=5) as conn, conn.transaction():
+        row = conn.execute(
             """
-            INSERT INTO support_tickets (customer_id, order_id, subject, status)
-            VALUES (%s, %s, %s, 'escalated')
-            RETURNING ticket_id
+            SELECT ticket_id, refund_id, approved, reviewer, review_notes, reviewed_at
+            FROM escalations WHERE escalation_id = %s FOR UPDATE
             """,
-            (customer_id, order_id, f"Escalation: {reason[:100]}"),
-        )
-        ticket_id = cur.fetchone()["ticket_id"]
+            (case_id,),
+        ).fetchone()
+        if row is None:
+            raise ValueError("Review case does not exist")
+        ticket_id, refund_id, approved, reviewer, notes, reviewed_at = row
+        if reviewed_at is not None:
+            return ApprovalDecision(
+                approved=approved, reviewer=reviewer, reason=notes, reviewed_at=reviewed_at
+            )
 
-        # 2. Insert escalation record
-        cur.execute(
+        if refund_id:
+            updated = conn.execute(
+                "UPDATE refunds SET status = %s WHERE refund_id = %s AND status = 'requested'",
+                ("approved" if review.approved else "rejected", refund_id),
+            )
+            if updated.rowcount != 1:
+                raise ValueError("The case refund is no longer pending")
+        conn.execute(
             """
-            INSERT INTO escalations (ticket_id, reason, priority, source_node)
-            VALUES (%s, %s, %s::escalation_priority, %s::escalation_source)
-            RETURNING escalation_id
+            UPDATE escalations SET approved = %s, reviewer = %s, review_notes = %s,
+                reviewed_at = %s WHERE escalation_id = %s
             """,
-            (ticket_id, reason, priority.lower(), source_node.lower()),
+            (review.approved, review.reviewer, review.reason, review.reviewed_at, case_id),
         )
-        escalation_id = str(cur.fetchone()["escalation_id"])
-        conn.commit()
-        conn.close()
-        return escalation_id
-    except Exception:
-        return None
-
-
-def update_refund_status_in_db(order_id: str, new_status: str, database_url: Optional[str] = None) -> bool:
-    """Updates refund record status in the database upon human approval or rejection."""
-    db_url = database_url or os.environ.get("DATABASE_URL", DEFAULT_DB_URL)
-    if not order_id:
-        return False
-
-    try:
-        conn = psycopg2.connect(db_url)
-        cur = conn.cursor()
-        cur.execute(
-            """
-            UPDATE refunds
-            SET status = %s::refund_status,
-                processed_at = CASE WHEN %s IN ('approved', 'processed') THEN now() ELSE processed_at END
-            WHERE order_id = %s
-            """,
-            (new_status, new_status, order_id),
+        conn.execute(
+            "UPDATE support_tickets SET status = 'resolved', resolved_at = now() WHERE ticket_id = %s",
+            (ticket_id,),
         )
-        conn.commit()
-        updated = cur.rowcount > 0
-        conn.close()
-        return updated
-    except Exception:
-        return False
+    return review
 
 
 @with_logging("human_approval")
 def human_approval_node(state: dict) -> dict:
-    """
-    Human-in-the-loop node.
-    Pauses execution via LangGraph interrupt() when high-risk actions or
-    escalations occur, persisting state to PostgreSQL.
-    Resumes when human supervisor submits review decision.
-    """
-    escalation = state.get("escalation")
-    action_result = state.get("action_result")
-    order_context = state.get("order_context")
-    decision = state.get("decision")
-
-    order_id = None
-    if order_context:
-        order_id = getattr(order_context, "order_id", None) or (
-            order_context.get("order_id") if isinstance(order_context, dict) else None
-        )
-    if not order_id and decision:
-        tool_args = getattr(decision, "tool_args", {}) or (
-            decision.get("tool_args", {}) if isinstance(decision, dict) else {}
-        )
-        order_id = tool_args.get("order_id")
-
-    reason = ""
-    if escalation:
-        reason = getattr(escalation, "reason", "") or (
-            escalation.get("reason", "") if isinstance(escalation, dict) else ""
-        )
-    elif action_result and getattr(action_result, "escalation_reason", None):
-        reason = action_result.escalation_reason
-
-    # Record in PostgreSQL escalations table
-    customer_id = state.get("customer_id")
-    record_escalation_in_db(
-        reason=reason or "Human approval required",
-        customer_id=customer_id,
-        order_id=order_id,
-        source_node="human_approval",
-    )
-
-    state["status"] = ConversationStatus.PENDING_APPROVAL
-
-    # Construct approval request payload
-    interrupt_payload = {
-        "type": "human_approval_required",
-        "conversation_id": state.get("conversation_id"),
-        "customer_id": state.get("customer_id"),
-        "order_id": order_id,
-        "reason": reason,
-        "action_name": getattr(action_result, "tool_name", None) if action_result else "review",
-        "action_output": getattr(action_result, "output", "") if action_result else "",
+    action_data = state.get("action_result")
+    action = ActionResult.model_validate(action_data) if action_data else None
+    escalation_data = state.get("escalation") or {
+        "reason": "Human approval required",
+        "priority": "medium",
+        "source_node": "action" if action else "reasoner",
     }
+    escalation = EscalationRecord.model_validate(escalation_data)
+    order = state.get("order_context")
+    order_id = order.get("order_id") if isinstance(order, dict) else getattr(order, "order_id", None)
+    conversation_id, customer_id = state.get("conversation_id"), state.get("customer_id")
+    trace = state.get("trace") or []
+    started_at = StepLog.model_validate(trace[-1]).started_at if trace else escalation.created_at
+    case_id = str(uuid5(NAMESPACE_URL, f"review/{conversation_id}/{started_at.isoformat()}"))
+    stored_case = None
+    if conversation_id and customer_id:
+        stored_case = record_escalation_in_db(
+            case_id, conversation_id, customer_id, order_id, escalation, action
+        )
+    elif requires_postgres() or (action and action.refund_id):
+        raise ValueError("A customer and conversation are required for a durable review")
 
-    # Pause execution until supervisor resumes
-    review_response: dict[str, Any] = interrupt(interrupt_payload)
-
-    # Execution resumes here once Command(resume=...) is provided
-    approved = review_response.get("approved", False)
-    reviewer = review_response.get("reviewer", "supervisor")
-    notes = review_response.get("notes", "")
-
-    state["approval_decision"] = ApprovalDecision(
-        approved=approved,
-        reason=notes,
-        reviewer=reviewer,
+    review_response: dict[str, Any] = interrupt({
+        "type": "human_approval_required",
+        "case_id": case_id,
+        "conversation_id": conversation_id,
+        "customer_id": customer_id,
+        "order_id": order_id,
+        "reason": escalation.reason,
+        "action_name": action.tool_name if action else "review",
+        "action_output": action.output if action else "",
+    })
+    if review_response.get("case_id", case_id) != case_id:
+        raise ValueError("Review does not match the pending case")
+    review = ApprovalDecision(
+        approved=review_response.get("approved", False),
+        reason=review_response.get("notes", ""),
+        reviewer=review_response.get("reviewer", "supervisor"),
     )
-
-    # Reflect approval decision in database refunds table
-    if order_id:
-        new_status = "approved" if approved else "rejected"
-        update_refund_status_in_db(order_id, new_status)
-
-    state["status"] = ConversationStatus.RESOLVED
+    if stored_case:
+        review = resolve_case(stored_case, review)
     return {
         **state,
-        "approval_decision": state["approval_decision"],
+        "approval_case_id": case_id,
+        "approval_decision": review,
         "status": ConversationStatus.RESOLVED,
     }
 
@@ -174,14 +143,22 @@ def resume_approval(
     approved: bool,
     reviewer: str = "supervisor",
     notes: str = "",
+    *,
+    case_id: str | None = None,
 ) -> dict:
-    """
-    Helper function to resume a paused conversation thread with supervisor decision.
-    """
-    resume_payload = {
-        "approved": approved,
-        "reviewer": reviewer,
-        "notes": notes,
-    }
-    config = {"configurable": {"thread_id": str(thread_id)}}
-    return app.invoke(Command(resume=resume_payload), config=config)
+    """Resume the current case, or return the committed result for a retry."""
+    config = get_thread_config(thread_id)
+    snapshot = app.get_state(config)
+    if not snapshot.interrupts:
+        completed_case = snapshot.values.get("approval_case_id")
+        if completed_case and (case_id is None or case_id == completed_case):
+            return app.invoke(None, config=config) if snapshot.next else snapshot.values
+        raise ValueError("No matching pending or resolved review")
+    pending, = snapshot.interrupts
+    pending_case = pending.value.get("case_id")
+    if case_id is not None and case_id != pending_case:
+        raise ValueError("Review does not match the pending case")
+    payload = {"approved": approved, "reviewer": reviewer, "notes": notes}
+    if pending_case:
+        payload["case_id"] = pending_case
+    return app.invoke(Command(resume={pending.id: payload}), config=config)
