@@ -201,7 +201,8 @@ EVAL_SCENARIOS = [
             {
                 "user": "This service is terrible! I am furious and I am going to sue your company immediately!",
                 "expect_action_type": ActionType.ESCALATE,
-                "expect_status": ConversationStatus.ESCALATED,
+                "expect_interrupt": True,
+                "expect_status": ConversationStatus.PENDING_APPROVAL,
             },
         ],
     },
@@ -371,6 +372,8 @@ def run_evaluation(use_mock: bool = False, delay_sec: float = 0.5) -> dict:
 
                 # --- Assertions ---
                 failures: list[str] = []
+                if turn.get("expect_interrupt") and not result.get("__interrupt__"):
+                    failures.append("Expected a supervisor interrupt")
                 if error_msg:
                     failures.append(f"Exception raised: {error_msg}")
 

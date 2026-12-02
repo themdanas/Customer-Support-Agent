@@ -117,6 +117,15 @@ def action_node(state: dict) -> dict:
                     raw_result = tool_fn(**tool_args)
             else:
                 raw_result = tool_fn(**tool_args)
+            if tool_name == "inspect_damage_photo":
+                verified = raw_result.get("verified") is True
+                raw_result = {
+                    "tool_name": tool_name,
+                    "success": verified,
+                    "output": raw_result.get("summary", "The photo could not be verified."),
+                    "requires_escalation": not verified,
+                    "escalation_reason": None if verified else "Visual damage verification unconfirmed.",
+                }
             if isinstance(raw_result, dict) and "tool_name" in raw_result:
                 action_result = ActionResult(**raw_result)
             else:

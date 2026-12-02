@@ -24,6 +24,8 @@ def route_after_reasoner(state: dict) -> str:
     )
     if action_type == ActionType.TOOL_CALL:
         return "action"
+    if action_type == ActionType.ESCALATE:
+        return "human_approval"
     return "response_builder"
 
 
@@ -64,6 +66,7 @@ def build_graph(
         route_after_reasoner,
         {
             "action": "action",
+            "human_approval": "human_approval",
             "response_builder": "response_builder",
         },
     )

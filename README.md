@@ -340,12 +340,66 @@ This project is licensed under the MIT License - see the [LICENSE](LICENSE) file
 
 ### Upgrade an existing PostgreSQL database
 
-Apply the handoff and trace migration before starting the updated agent.
+Apply the handoff and trace migrations before starting the updated agent.
 
 ```sh
 docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U postgres -d support_agent < migrations/001_durable_handoffs.sql
+docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U postgres -d support_agent < migrations/002_allow_anonymous_escalations.sql
 ```
 
 Fresh databases get these changes from `docker/init.sql`. For deployed agents, set
 `SUPPORT_AGENT_REQUIRE_POSTGRES=true` and `LANGGRAPH_STRICT_MSGPACK=true` to require
 durable checkpoints and enforce the checkpoint serializer allowlist.
+
+### Run the FastAPI service locally
+
+Start PostgreSQL, apply the migrations above, and install the project with `pip install -e .`.
+Set these values in `.env` using a customer UUID from the synthetic database and distinct
+keys for every customer and supervisor.
+
+```dotenv
+SUPPORT_AGENT_CUSTOMER_KEYS={"<customer UUID>":"<customer API key>"}
+SUPPORT_AGENT_SUPERVISOR_KEYS={"demo-reviewer":"<supervisor API key>"}
+SUPPORT_AGENT_DEMO_ORIGIN=http://localhost:5173
+```
+
+```sh
+uvicorn src.api:app --host 127.0.0.1 --port 8000
+curl http://127.0.0.1:8000/health
+```
+
+- Send JSON containing `message` to `POST /api/v1/chat` with the customer's
+  `X-API-Key`. Use the returned `conversation_id` in subsequent requests.
+- For a photo, send multipart form data with `message`, an optional `conversation_id`,
+  and an `image` file. JPEG, PNG, and WebP uploads are limited to 4 MiB and 12 megapixels.
+- With the supervisor's `X-API-Key`, use `GET /api/v1/escalations` to locate a case.
+  Send `case_id`, `approved`, and optional `notes` to
+  `POST /api/v1/escalations/{conversation_id}/resolve`.
+- With the customer's key, use `GET /api/v1/chat/{conversation_id}` to read the
+  reply and status after the supervisor decision.
+
+### Preview the demo UI locally
+
+With the Python project dependencies installed, start PostgreSQL and launch the
+Vite UI and API together.
+
+```sh
+docker compose up -d --wait postgres
+npm --prefix demo ci
+python demo/run.py
+```
+
+Choose a supervisor key at the prompt. Open `http://127.0.0.1:5173`. The
+launcher creates a separate local PostgreSQL database named
+`support_agent_ui_demo`, seeds two synthetic orders, and runs the mock reasoning
+client. Local uploads that cannot be verified automatically go to the supervisor
+queue. The browser starts with access to the synthetic customer. Enter the key
+you chose in the Supervisor view.
+
+- **Track an order** fills the composer with a sample order number. Send it and
+  ask a follow-up to see the pinned order and execution trace.
+- **Report damage** fills in the delivered order. Attach a photo and send it.
+  Open the supervisor queue to review the case.
+- **Request a refund** fills in a $90 refund on a $100 order. Approve or reject
+  the case in the supervisor queue and return to the customer view to see the
+  committed outcome. An approved refund remains recorded in the demo database.

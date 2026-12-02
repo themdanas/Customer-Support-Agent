@@ -62,6 +62,14 @@ def inspect_damage_photo(
         if api_key is not None
         else (os.environ.get("GROQ_API_KEY") or os.environ.get("GROK_API_KEY"))
     )
+    if not key and image_source.startswith("data:image/"):
+        return {
+            "verified": False,
+            "has_damage": False,
+            "confidence": 0.0,
+            "damage_description": "Vision service unavailable.",
+            "summary": "Damage could not be verified automatically.",
+        }
     if not key:
         # Fallback if running offline without API key
         return {
@@ -74,7 +82,7 @@ def inspect_damage_photo(
 
     from groq import Groq
 
-    client = Groq(api_key=key)
+    client = Groq(api_key=key, timeout=15.0, max_retries=1)
 
     product_hint = f" The item claimed to be damaged is: {product_name}." if product_name else ""
     prompt = f"""You are an automated e-commerce quality assurance and damage inspection specialist.{product_hint}
@@ -112,10 +120,10 @@ Respond strictly in JSON with this exact schema:
         content = resp.choices[0].message.content or "{}"
         parsed = json.loads(content)
 
-        has_damage = bool(parsed.get("has_damage", False))
+        has_damage = parsed.get("has_damage") is True
         confidence = float(parsed.get("confidence", 0.0))
         description = parsed.get("damage_description", "No description provided.")
-        verified = has_damage and (confidence >= 0.5)
+        verified = has_damage and parsed.get("is_product") is True and 0.5 <= confidence <= 1.0
 
         summary = (
             f"Physical damage confirmed ({description})"
@@ -131,11 +139,11 @@ Respond strictly in JSON with this exact schema:
             "summary": summary,
         }
     except Exception as e:
-        logger.warning(f"Error during vision damage inspection: {e}")
+        logger.warning("Vision damage inspection failed (%s)", type(e).__name__)
         return {
             "verified": False,
             "has_damage": False,
             "confidence": 0.0,
-            "damage_description": f"Inspection service error: {str(e)}",
+            "damage_description": "Vision service unavailable.",
             "summary": "Damage could not be verified automatically.",
         }

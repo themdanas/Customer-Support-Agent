@@ -118,9 +118,11 @@ def test_response_builder_instructional_guidance_no_robotic_prefix():
     assert updated_state["final_response"].startswith("Please provide photographic evidence")
     assert "Unable to complete request:" not in updated_state["final_response"]
 
-def test_full_graph_execution_order_status_escalation_flow():
+def test_full_graph_execution_order_status_escalation_flow(monkeypatch):
     """When order is not found, MockLLM escalates to human."""
     llm = MockLLMClient()
+    monkeypatch.setattr("src.agent.human_approval.record_escalation_in_db", lambda *args: None)
+    monkeypatch.setattr("src.agent.observability.logger.persist_turn_trace", lambda *args: None)
     app = build_graph(llm)
 
     initial_state = {
@@ -132,11 +134,7 @@ def test_full_graph_execution_order_status_escalation_flow():
     result = app.invoke(initial_state)
 
     assert result["intent"] == "order_status"
-    assert result["status"] == ConversationStatus.ESCALATED
-    assert "human agent" in result["final_response"]
-
-    # Verify all 4 nodes logged their steps in the trace
-    trace_nodes = [log.node_name for log in result["trace"]]
-    assert trace_nodes == ["router", "retrieval", "reasoner", "response_builder"]
-    for log in result["trace"]:
-        assert log.latency_ms >= 0
+    assert result["status"] == ConversationStatus.PENDING_APPROVAL
+    assert result["__interrupt__"][0].value["action_name"] == "review"
+    assert result["escalation"].source_node == "reasoner"
+    assert [log.node_name for log in result["trace"]] == ["router", "retrieval", "reasoner"]

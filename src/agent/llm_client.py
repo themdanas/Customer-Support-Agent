@@ -303,21 +303,13 @@ class GroqLLMClient(LLMClient):
         normalized_order = _normalize_order_context(order_context)
         order_text = json.dumps(normalized_order, default=str) if normalized_order else "None"
 
-        # Check if image_source was provided or embedded in message text
-        if not image_source:
-            m = re.search(r"\[Image attached:\s*([^\]]+)\]", message)
-            if m:
-                image_source = m.group(1).strip()
-
         image_info = ""
         if image_source:
             image_info = (
-                f"\n### Customer Attached Photo Evidence:\n"
-                f"- Image Source: {image_source}\n"
-                f"- Photo Status: PROVIDED by customer in this session.\n"
-                f"INSTRUCTION: If the customer is reporting or following up on a damaged/defective item "
-                f"and an Order ID is available in Customer Order Context, call report_damaged_item with "
-                f"order_id, photo_provided=True, and image_source='{image_source}'.\n"
+                "\n### Customer Attached Photo Evidence:\n"
+                "A photo is attached to this session. For a damaged-item request with a known "
+                "order, call report_damaged_item with the order ID and photo_provided=true. "
+                "The application supplies the image to the tool.\n"
             )
 
         system_prompt = f"""You are an expert, stateful customer support agent for an e-commerce company.
@@ -333,7 +325,7 @@ Your role is to reason through customer inquiries strictly according to company 
 - initiate_refund(order_id: str, amount: float, reason: str): Process or request a refund.
 - change_shipping_address(order_id: str, new_address: str): Change shipping destination (Allowed ONLY if order status is 'pending').
 - report_lost_package(order_id: str, notes: str): Flag package as lost for carrier investigation.
-- report_damaged_item(order_id: str, photo_provided: bool, image_source: str, notes: str): Report damaged/broken goods. Automated vision will inspect image_source if provided.
+- report_damaged_item(order_id: str, photo_provided: bool, notes: str): Submit a damaged-item claim. The application attaches the photo and the tool verifies it.
 - check_order_status(order_id: str): Query tracking information.
 
 ### Critical Multi-Turn Memory & Grounding Rules:
@@ -346,7 +338,7 @@ Your role is to reason through customer inquiries strictly according to company 
    - For refunds (non-damage): call `initiate_refund`.
    - For address changes: call `change_shipping_address`.
    - For lost packages: call `report_lost_package`.
-   - For damaged items: ONLY call `report_damaged_item` if `image_source` (photo evidence) has been provided in this turn or an earlier turn AND an order is known. If the customer reports damage but HAS NOT provided a photo yet, set `action_type="answer"` and warmly ask for a photo. If they provided a photo but `Customer Order Context` is `None`, set `action_type="answer"` and ask for their Order ID.
+   - For damaged items: ONLY call `report_damaged_item` if a photo is attached to the session AND an order is known. If the customer reports damage but HAS NOT provided a photo yet, set `action_type="answer"` and warmly ask for a photo. If they provided a photo but `Customer Order Context` is `None`, set `action_type="answer"` and ask for their Order ID. When a customer follows up on damage and both prerequisites are present, call the tool immediately. The tool performs verification and decides whether supervisor review is needed.
 4. **ANSWER**: If the customer asks an informational question or needs to provide missing required info (either Order ID when `Customer Order Context` is `None`, or a photo for a damage claim), set `action_type="answer"` and provide a warm, concise `draft_response`.
 5. **ESCALATE**: If the customer is furious, threatens legal action, or cannot be resolved under policy, set `action_type="escalate"`.
 

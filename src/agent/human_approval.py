@@ -4,6 +4,8 @@ from typing import Any
 from uuid import NAMESPACE_URL, uuid5
 
 from langgraph.types import Command, interrupt
+from psycopg import OperationalError
+from psycopg_pool import PoolTimeout
 
 from src.agent.observability.logger import with_logging
 from src.agent.persistence import get_connection_pool, get_thread_config, requires_postgres
@@ -13,7 +15,7 @@ from src.agent.state import ActionResult, ApprovalDecision, ConversationStatus, 
 def record_escalation_in_db(
     case_id: str,
     conversation_id: str,
-    customer_id: str,
+    customer_id: str | None,
     order_id: str | None,
     escalation: EscalationRecord,
     action: ActionResult | None,
@@ -25,14 +27,16 @@ def record_escalation_in_db(
             "SELECT 1 FROM escalations WHERE escalation_id = %s", (case_id,)
         ).fetchone()
         if not existing:
-            ticket_id, = conn.execute(
-                """
-                INSERT INTO support_tickets (customer_id, order_id, subject, status)
-                VALUES (%s, %s, 'Supervisor review', 'escalated')
-                RETURNING ticket_id
-                """,
-                (customer_id, order_id),
-            ).fetchone()
+            ticket_id = None
+            if customer_id:
+                ticket_id, = conn.execute(
+                    """
+                    INSERT INTO support_tickets (customer_id, order_id, subject, status)
+                    VALUES (%s, %s, 'Supervisor review', 'escalated')
+                    RETURNING ticket_id
+                    """,
+                    (customer_id, order_id),
+                ).fetchone()
             conn.execute(
                 """
                 INSERT INTO escalations
@@ -103,12 +107,16 @@ def human_approval_node(state: dict) -> dict:
     started_at = StepLog.model_validate(trace[-1]).started_at if trace else escalation.created_at
     case_id = str(uuid5(NAMESPACE_URL, f"review/{conversation_id}/{started_at.isoformat()}"))
     stored_case = None
-    if conversation_id and customer_id:
-        stored_case = record_escalation_in_db(
-            case_id, conversation_id, customer_id, order_id, escalation, action
-        )
+    if conversation_id:
+        try:
+            stored_case = record_escalation_in_db(
+                case_id, conversation_id, customer_id, order_id, escalation, action
+            )
+        except (OperationalError, PoolTimeout):
+            if customer_id or requires_postgres():
+                raise
     elif requires_postgres() or (action and action.refund_id):
-        raise ValueError("A customer and conversation are required for a durable review")
+        raise ValueError("A conversation is required for a durable review")
 
     review_response: dict[str, Any] = interrupt({
         "type": "human_approval_required",

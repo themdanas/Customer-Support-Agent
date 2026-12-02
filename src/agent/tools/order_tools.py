@@ -257,8 +257,14 @@ def report_damaged_item(
                     "requires_escalation": True,
                     "escalation_reason": "Visual damage verification unconfirmed; requires human inspection.",
                 }
-        except Exception as e:
-            photo_provided = False
+        except Exception:
+            return {
+                "tool_name": "report_damaged_item",
+                "success": False,
+                "output": "The photo could not be verified automatically.",
+                "requires_escalation": True,
+                "escalation_reason": "Vision verification unavailable; requires human inspection.",
+            }
 
     conn = _get_db_conn()
     try:
