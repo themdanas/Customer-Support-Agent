@@ -39,7 +39,7 @@ def _build_reasoner_message(state: dict, messages: list[dict], image_source: Opt
         f"Active Intent: {state.get('intent') or 'unknown'}",
         f"Pinned Order ID: {order_id or 'Not yet provided'}",
         f"Ticket Count on Order: {state.get('ticket_count', 0)}",
-        f"Image Evidence in Session: {image_source or 'None'}",
+        f"Image Evidence in Session: {'Attached' if image_source else 'None'}",
         "--- Recent Conversation History ---",
         *history_lines,
         "==========================================",

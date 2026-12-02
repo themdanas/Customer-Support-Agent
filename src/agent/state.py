@@ -172,6 +172,8 @@ class ConversationStatus(str, Enum):
 
 
 class AgentState(TypedDict, total=False):
+    public_api: bool
+
     # Persistence identifiers
     conversation_id: Annotated[str, preserve_if_none]
     customer_id: Annotated[str, preserve_if_none]

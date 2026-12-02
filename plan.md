@@ -28,13 +28,19 @@ The six-node LangGraph workflow, CLI, conversation memory, policy retrieval, vis
 
 ## Phase B — Build the FastAPI service
 
-- [ ] Add `src/api.py` with `POST /api/v1/chat`, `GET /api/v1/escalations`, `POST /api/v1/escalations/{conversation_id}/resolve`, and `GET /health`.
-- [ ] Authenticate customer and supervisor requests. Derive customer and reviewer identity from the authenticated request, enforce thread ownership, and keep review endpoints supervisor-only. Use environment-configured API credentials and restrict CORS to the demo origin.
-- [ ] Accept validated image uploads with type and size limits. Keep local file paths confined to the CLI. Treat failed or unavailable vision verification as a review case.
-- [ ] Return the reply, workflow status, and safe order and trace fields. Keep internal exceptions and sensitive customer data out of public responses.
-- [ ] Add FastAPI integration tests for multi-turn chat, image validation, thread ownership, supervisor authorization, approval and rejection, and database readiness.
+- [x] Add `src/api.py` with `POST /api/v1/chat`, `GET /api/v1/escalations`, `POST /api/v1/escalations/{conversation_id}/resolve`, and `GET /health`.
+- [x] Authenticate customer and supervisor requests. Derive customer and reviewer identity from the authenticated request, enforce thread ownership, and keep review endpoints supervisor-only. Use environment-configured API credentials and restrict CORS to the demo origin.
+- [x] Accept validated image uploads with type and size limits. Keep local file paths confined to the CLI. Treat failed or unavailable vision verification as a review case.
+- [x] Return the reply, workflow status, and safe order and trace fields. Keep internal exceptions and sensitive customer data out of public responses.
+- [x] Add FastAPI integration tests for multi-turn chat, image validation, thread ownership, supervisor authorization, approval and rejection, and database readiness.
 
 **Done when** the local API can run a customer conversation through a durable supervisor decision and the tests cover the customer and supervisor access boundaries.
+
+## Local UI prototype — Before Phase C
+
+- [x] Build the customer view with sample order shortcuts, multi-turn chat, image upload, pending review status, and an execution trace.
+- [x] Build the protected supervisor view with a pending queue and approve or reject controls. Show the committed outcome in both views.
+- [x] Exercise multi-turn order tracking, damage photo review, and committed supervisor decisions through the local Vite proxy.
 
 ## Phase C — Containerize and deploy
 
@@ -44,14 +50,12 @@ The six-node LangGraph workflow, CLI, conversation memory, policy retrieval, vis
 
 **Done when** the live API passes the smoke tests with managed PostgreSQL.
 
-## Phase D — Ship the demo UI and documentation
+## Phase D — Publish the demo and finish documentation
 
-- [ ] Build the customer tab with sample order shortcuts, multi-turn chat, image upload, pending review status, and a trace drawer with node latencies.
-- [ ] Build the protected supervisor tab with a pending queue and approve or reject controls. Show the committed outcome in both views.
-- [ ] Verify the three demo journeys end to end. A customer checks order status across two turns, submits a damage photo for review, and receives the outcome of a supervisor decision on an escalated request.
-- [ ] Update the README with setup instructions, the live demo link, the architecture diagram, a walkthrough of the supervisor flow, and the measured live evaluation results.
+- [ ] Connect the local UI to the deployed API and verify the three demo journeys against the live service.
+- [ ] Update the README with the live demo link, the architecture diagram, a walkthrough of the supervisor flow, and the measured live evaluation results.
 
-**Done when** a reviewer can open the demo and complete all three journeys using the supplied synthetic data.
+**Done when** a reviewer can open the public demo and complete all three journeys using the supplied synthetic data.
 
 ## Verification after code changes
 
