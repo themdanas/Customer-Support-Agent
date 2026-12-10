@@ -1,0 +1,14 @@
+**
+!Dockerfile
+!README.md
+!pyproject.toml
+!docker/
+!docker/requirements.lock
+!src/
+!src/**
+!api/
+!api/**
+!policies/
+!policies/*.md
+**/__pycache__/
+**/*.pyc

@@ -30,25 +30,7 @@ def prepare_database() -> None:
             if demo.execute("SELECT to_regclass('public.orders')").fetchone()[0] is None:
                 demo.execute((ROOT / "docker" / "init.sql").read_text())
             with demo.transaction():
-                demo.execute(
-                    """
-                    INSERT INTO customers (customer_id, full_name, email)
-                    VALUES (%s, 'Demo Customer', 'customer@relay.example')
-                    ON CONFLICT (customer_id) DO NOTHING
-                    """,
-                    (CUSTOMER,),
-                )
-                demo.execute(
-                    """
-                    INSERT INTO orders (order_id, customer_id, status, total_amount, placed_at, delivered_at)
-                    VALUES
-                        ('a0000000-0000-4000-8000-000000000001', %s, 'delivered', 64,
-                         now() - interval '3 days', now() - interval '1 day'),
-                        ('a0000000-0000-4000-8000-000000000002', %s, 'pending', 100, now(), NULL)
-                    ON CONFLICT (order_id) DO NOTHING
-                    """,
-                    (CUSTOMER, CUSTOMER),
-                )
+                demo.execute((ROOT / "demo" / "seed.sql").read_text())
 
 
 def main() -> None:

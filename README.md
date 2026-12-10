@@ -177,7 +177,7 @@ support-agent/
 
 Start the PostgreSQL 16 Alpine container with the preconfigured schema:
 ```bash
-docker compose up -d
+docker compose up -d postgres
 ```
 Verify the container is healthy:
 ```bash
@@ -351,6 +351,7 @@ Fresh databases get these changes from `docker/init.sql`. For deployed agents, s
 `SUPPORT_AGENT_REQUIRE_POSTGRES=true` and `LANGGRAPH_STRICT_MSGPACK=true` to require
 durable checkpoints and enforce the checkpoint serializer allowlist.
 
+
 ### Run the FastAPI service locally
 
 Start PostgreSQL, apply the migrations above, and install the project with `pip install -e .`.
@@ -403,3 +404,46 @@ you chose in the Supervisor view.
 - **Request a refund** fills in a $90 refund on a $100 order. Approve or reject
   the case in the supervisor queue and return to the customer view to see the
   committed outcome. An approved refund remains recorded in the demo database.
+
+### Run the containerized API
+
+Configure the customer and supervisor keys in `.env` as described above. Run:
+
+```sh
+docker compose up -d --build --wait agent-api
+curl --fail http://127.0.0.1:8000/health
+```
+
+The API image installs the Python 3.11 dependencies from `docker/requirements.lock`
+and builds its policy index from the checked-in Markdown. To switch back to
+the local demo launcher, run `docker compose stop agent-api` to release port 8000.
+
+### Deploy the API and dashboard
+
+1. Provision a dedicated PostgreSQL 16 demo database. Set `DATABASE_URL` in
+   your shell to its connection string. Initialize a **new, empty database**
+   and load the dashboard fixtures:
+
+   ```sh
+   psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -f docker/init.sql &&
+   psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 --single-transaction -f demo/seed.sql
+   ```
+
+   For an existing demo database, run the two files in `migrations/` in numeric
+   order using `psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -f <file>`, then load
+   the seed file. Reapplying the seed preserves existing order and refund state.
+2. Deploy the root Dockerfile as a web service. Set `DATABASE_URL`,
+   `SUPPORT_AGENT_CUSTOMER_KEYS` (map the synthetic customer
+   `d0000000-0000-4000-8000-000000000001` to a key), and
+   `SUPPORT_AGENT_SUPERVISOR_KEYS` in the host's secret settings. Set
+   `SUPPORT_AGENT_DEMO_ORIGIN` to the dashboard's exact HTTPS origin. The image
+   listens on `PORT` (default 8000) and serves readiness at `/health`.
+   Set `GROQ_API_KEY` for live reasoning or omit it for the mock client.
+3. Publish the dashboard as a static site with `demo` as its root. Set
+   `VITE_API_BASE` to the API's HTTPS origin at build time, build with
+   `npm ci && npm run build`, and publish `dist/`. Enter the demo customer or
+   supervisor key in the corresponding view.
+4. Check the public health endpoint, track the delivered order, and ask a
+   follow-up in the same thread. Submit the sample refund, restart the API
+   while it awaits approval, and resolve it in the Supervisor tab. Check the
+   committed outcome in the customer conversation.

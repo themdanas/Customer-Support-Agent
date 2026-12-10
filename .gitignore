@@ -133,6 +133,7 @@ postgres/
 
 # Allow schema/migration SQL if stored intentionally
 !docker/init.sql
+!demo/seed.sql
 !migrations/**/*.sql
 !database/migrations/**/*.sql
 !db/migrations/**/*.sql
