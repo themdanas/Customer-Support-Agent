@@ -18,5 +18,25 @@ services:
       timeout: 5s
       retries: 5
 
+  agent-api:
+    build: .
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://postgres:postgres@postgres:5432/support_agent
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      GROQ_MODEL: ${GROQ_MODEL:-qwen/qwen3.8-27b}
+      SUPPORT_AGENT_CUSTOMER_KEYS: ${SUPPORT_AGENT_CUSTOMER_KEYS:-}
+      SUPPORT_AGENT_SUPERVISOR_KEYS: ${SUPPORT_AGENT_SUPERVISOR_KEYS:-}
+      SUPPORT_AGENT_DEMO_ORIGIN: ${SUPPORT_AGENT_DEMO_ORIGIN:-http://127.0.0.1:5173}
+    ports:
+      - "127.0.0.1:8000:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/health', timeout=4).close()"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
 volumes:
   postgres_data:

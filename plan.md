@@ -44,7 +44,7 @@ The six-node LangGraph workflow, CLI, conversation memory, policy retrieval, vis
 
 ## Phase C — Containerize and deploy
 
-- [ ] Build the API image with pinned runtime dependencies and a policy index generated from the checked-in Markdown. Add the API service to Compose with a PostgreSQL health dependency.
+- [x] Build the API image with pinned runtime dependencies and a policy index generated from the checked-in Markdown. Add the API service to Compose with a PostgreSQL health dependency.
 - [ ] Deploy the API and managed PostgreSQL to the selected host. Apply migrations, seed synthetic demo orders, and configure secrets and production checkpointing.
 - [ ] Smoke-test HTTPS health, multi-turn chat, and supervisor review against the deployed service. Verify that pending cases survive an API restart.
 
@@ -67,4 +67,4 @@ python eval/run_evals.py --mock
 python eval/run_evals.py --delay 1.0
 ```
 
-Record failures and unavailable checks before marking a milestone complete. PostgreSQL integration and live Groq behavior still need a verified baseline.
+Record failures and unavailable checks before marking a milestone complete. The local baseline includes 69 passing tests and six passing scenarios in both the mock and live Groq evaluations. Public HTTPS and managed PostgreSQL verification are pending.
