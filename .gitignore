@@ -216,3 +216,4 @@ reports/generated/
 # ------------------------------------------------------------
 config.local.py
 settings.local.py
+image/
