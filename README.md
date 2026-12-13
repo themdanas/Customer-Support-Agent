@@ -2,7 +2,21 @@
 
 An e-commerce support demo built with LangGraph, FastAPI, PostgreSQL, and Groq. Customers can track orders, upload damage photos, and request refunds. Supervisors can approve or reject escalations, and customers can see the decision in their conversation. The demo uses synthetic orders and simulated transactions.
 
+## Try the live demo
+
 [Open the public dashboard](https://customer-support-agent-3a9h.onrender.com)
+
+Use these credentials for the synthetic customer account:
+
+- **Customer API key** — `9fa0de2efbf9ed0a16face498ff7c12af2d86c1551cffc13`
+- **Customer ID** — `3b603624-ab3f-493c-b069-1def1cf9f777`
+- **Sample order ID** — `0045ac7a-cee7-42e0-8f50-5bdf622395ac`
+
+1. In the **Customer** tab, open **Customer access**, paste the API key, and click **Use key**. The key identifies the customer account.
+2. Send `Where is my order 0045ac7a-cee7-42e0-8f50-5bdf622395ac?` and ask a follow-up in the same conversation.
+3. Open **Execution trace** to see which steps ran and how long they took.
+
+The **Supervisor** tab requires a separate reviewer key.
 
 ## Architecture
 
