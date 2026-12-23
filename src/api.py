@@ -13,7 +13,6 @@ from typing import Annotated, Literal
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
-import psycopg
 from fastapi import Depends, FastAPI, Header, HTTPException, Path, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
@@ -24,7 +23,8 @@ from starlette.datastructures import UploadFile
 from src.agent.graph import build_graph
 from src.agent.human_approval import resume_approval
 from src.agent.llm_client import get_llm_client
-from src.agent.persistence import get_connection_pool, get_thread_config
+from src.agent.persistence import get_connection_pool, get_lock_pool, get_thread_config
+from src.agent.replies import pending_review_reply
 from src.agent.retrieval import order_belongs_to_customer
 from src.agent.state import ConversationStatus, OrderStatus
 
@@ -167,7 +167,7 @@ def _public_state(conversation_id: UUID, state: dict, *, customer_id: str, inter
             break
     return ChatOutput(
         conversation_id=conversation_id,
-        final_response="Your request is pending supervisor review." if interrupts else (
+        final_response=pending_review_reply(state) if interrupts else (
             state.get("final_response") or "Your request is still being processed."
         ),
         status=ConversationStatus.PENDING_APPROVAL if interrupts else state.get(
@@ -182,8 +182,8 @@ def _public_state(conversation_id: UUID, state: dict, *, customer_id: str, inter
 
 @contextmanager
 def _thread_lock(conversation_id: UUID | str):
-    # Use a separate connection so waiting API requests cannot exhaust the graph's pool.
-    with psycopg.connect(get_connection_pool().conninfo, connect_timeout=5, prepare_threshold=None) as conn:
+    # Use a separate pool so requests holding a lock cannot exhaust the graph's pool.
+    with get_lock_pool().connection(timeout=5) as conn:
         locked, = conn.execute(
             "SELECT pg_try_advisory_xact_lock(hashtextextended(%s, 3))", (str(conversation_id),)
         ).fetchone()
@@ -276,7 +276,9 @@ def create_app() -> FastAPI:
             if image is not None:
                 state["image_source"] = image
                 state["messages"][0]["image_source"] = image
-            result = app.invoke(state, config=config)
+            # Save one checkpoint when the turn ends or pauses, not one per node. An interrupted
+            # turn is never resumed midway: the customer's next message starts from the router.
+            result = app.invoke(state, config=config, durability="exit")
             return _public_state(conversation_id, result, customer_id=customer_id, interrupts=result.get("__interrupt__") or ())
 
     @service.post("/api/v1/chat", response_model=ChatOutput)

@@ -1,6 +1,8 @@
 from __future__ import annotations
 import os
+import time
 from typing import Optional
+from weakref import WeakKeyDictionary
 from psycopg_pool import ConnectionPool
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.checkpoint.memory import MemorySaver
@@ -21,7 +23,19 @@ def requires_postgres() -> bool:
 
 
 _POOL: Optional[ConnectionPool] = None
+_LOCK_POOL: Optional[ConnectionPool] = None
+_CHECK_INTERVAL = 30.0
+_LAST_CHECKED: WeakKeyDictionary = WeakKeyDictionary()
 _CHECKPOINTER: Optional[BaseCheckpointSaver] = None
+
+def _check_connection(conn) -> None:
+    """Health-check a connection at most every 30 seconds, since each check is a round trip."""
+    now = time.monotonic()
+    if now - _LAST_CHECKED.get(conn, float("-inf")) < _CHECK_INTERVAL:
+        return
+    ConnectionPool.check_connection(conn)
+    _LAST_CHECKED[conn] = now
+
 
 def get_connection_pool(database_url: Optional[str] = None) -> ConnectionPool:
     """Returns or creates a shared ConnectionPool for PostgreSQL checkpointing with automatic health-checking."""
@@ -32,9 +46,9 @@ def get_connection_pool(database_url: Optional[str] = None) -> ConnectionPool:
         )
         _POOL = ConnectionPool(
             conninfo=url,
-            min_size=1,
+            min_size=4,
             max_size=10,
-            check=ConnectionPool.check_connection,
+            check=_check_connection,
             reconnect_timeout=15.0,
             open=True,
             kwargs={"autocommit": True, "prepare_threshold": None},
@@ -42,9 +56,26 @@ def get_connection_pool(database_url: Optional[str] = None) -> ConnectionPool:
     return _POOL
 
 
+def get_lock_pool() -> ConnectionPool:
+    """Connections held for a whole request, kept apart so they cannot exhaust the graph's pool."""
+    global _LOCK_POOL
+    conninfo = get_connection_pool().conninfo
+    if _LOCK_POOL is None or _LOCK_POOL.closed or _LOCK_POOL.conninfo != conninfo:
+        if _LOCK_POOL and not _LOCK_POOL.closed:
+            _LOCK_POOL.close()
+        _LOCK_POOL = ConnectionPool(
+            conninfo=conninfo, min_size=1, max_size=20, check=_check_connection,
+            open=True, kwargs={"prepare_threshold": None},
+        )
+    return _LOCK_POOL
+
+
 def close_connection_pool() -> None:
-    """Closes the shared ConnectionPool if open."""
-    global _POOL, _CHECKPOINTER
+    """Closes the shared connection pools if open."""
+    global _POOL, _LOCK_POOL, _CHECKPOINTER
+    if _LOCK_POOL and not _LOCK_POOL.closed:
+        _LOCK_POOL.close()
+    _LOCK_POOL = None
     if _POOL and not _POOL.closed:
         _POOL.close()
     _POOL = None

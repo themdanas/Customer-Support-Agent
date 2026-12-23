@@ -119,7 +119,7 @@ All financial and operational rules are enforced in Python (`order_tools.py`, `a
 
 - **Structured JSON Enforcement:** `GroqLLMClient.decide()` uses `response_format={"type": "json_object"}` with `max_tokens=500` and a strict JSON instruction anchor at the end of the `user` message so bare fragment inputs (e.g., `"order_id 0d3ecb4b-..."`) do not trigger plain-text chat completions.
 - **HTTP 400 `json_validate_failed` Recovery:** `_call_with_fallback()` catches Groq's server-side JSON validation error, removes `response_format`, appends a corrective system error prompt, retries once, and extracts the `{...}` payload via regex.
-- **HTTP 503 / 429 / Timeout Failover:** The Groq client is initialized with `timeout=15.0, max_retries=1`. On `503` (over capacity), `429` (rate limit), `404` (decommissioned), or timeout, `_call_with_fallback()` automatically fails over to `FALLBACK_MODEL` (`openai/gpt-oss-20b`).
+- **HTTP 503 / 429 / Timeout Failover:** The Groq client is initialized with `timeout=15.0, max_retries=0` so a rate limit never sleeps before failover. On any `5xx`, `429` (rate limit), `404` (decommissioned), timeout, or connection error, `_call_with_fallback()` immediately fails over to `FALLBACK_MODEL` (`openai/gpt-oss-20b`), which gets one SDK retry.
 - **Deterministic `tool_args` Backfill:** If the LLM selects `ActionType.TOOL_CALL` but omits `order_id`, `image_source`, or refund `amount`, `decide()` backfills them from the verified `order_context` and session state.
 
 ---

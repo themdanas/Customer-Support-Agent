@@ -170,6 +170,6 @@ def test_cli_recovers_order_after_selecting_customer(monkeypatch, capsys, tmp_pa
     output = capsys.readouterr().out
     assert "select a customer account before I can verify this order" in output
     assert "does not match a local demo customer" in output
-    assert "Your order is currently 'delivered'" in output
+    assert "Your order is marked as delivered" in output
     assert "Please attach a photo of the damaged item" in output
     assert "Agent: Damage claim verified." in output

@@ -58,7 +58,7 @@ npm --prefix demo ci
 python demo/run.py
 ```
 
-Open [the local dashboard](http://127.0.0.1:5173). The launcher seeds a separate demo database and uses the mock reasoning client. Enter the key you chose at startup to open the Supervisor queue.
+Open [the local dashboard](http://127.0.0.1:5173). The launcher seeds a separate demo database and uses the mock reasoning client, which gives scripted replies. To get replies from the real model, set `GROQ_API_KEY` in `.env` and run `python demo/run.py --live`. Enter the key you chose at startup to open the Supervisor queue.
 
 Try the sample order shortcuts to track an order across turns, upload a damage photo, or request a refund that requires review. In the Supervisor tab, approve or reject the case, then return to the customer conversation to see the outcome.
 

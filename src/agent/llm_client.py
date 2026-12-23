@@ -4,8 +4,10 @@ import re
 import json
 import logging
 from abc import ABC, abstractmethod
+from datetime import datetime, timezone
 from typing import Optional, Any
 
+from src.agent.replies import SHIPPING_ESTIMATE, delivery_time_reply, order_detail_reply, order_status_reply
 from src.agent.state import ActionType, ReasonerDecision
 
 logger = logging.getLogger(__name__)
@@ -147,7 +149,6 @@ class MockLLMClient(LLMClient):
                 else getattr(order_context, "order_id", "mock-order-id")
             ) if order_context else "mock-order-id"
 
-            import re
             amt_match = re.search(r"\$?\s*(\d+(?:\.\d{1,2})?)", text)
             amount = float(amt_match.group(1)) if amt_match else 20.0
 
@@ -163,17 +164,14 @@ class MockLLMClient(LLMClient):
             )
 
         if order_context is not None:
-            status = (
-                order_context.get("status")
-                if isinstance(order_context, dict)
-                else getattr(order_context, "status", "shipped")
-            )
+            asks_timing = re.search(r"\b(how long|how much time|when|eta)\b", text)
+            reply = (delivery_time_reply if asks_timing else order_status_reply)(order_context)
+            if "detail" in text or reply in message:
+                reply = order_detail_reply(order_context)
             return ReasonerDecision(
                 action_type=ActionType.ANSWER,
                 rationale="Order context available, answering directly from status.",
-                draft_response=(
-                    f"Your order is currently '{status}'. Let me know if you would like more detail."
-                ),
+                draft_response=reply,
             )
 
         return ReasonerDecision(
@@ -193,7 +191,8 @@ class GroqLLMClient(LLMClient):
         api_key: Optional[str] = None,
         model: Optional[str] = None,
     ):
-        from groq import Groq
+        import httpx
+        from groq import DefaultHttpxClient, Groq
 
         # Support both GROQ_API_KEY and GROK_API_KEY from environment
         resolved_key = (
@@ -206,12 +205,19 @@ class GroqLLMClient(LLMClient):
                 "Groq API key not found. Please set GROQ_API_KEY or GROK_API_KEY in your .env file."
             )
 
-        self.client = Groq(api_key=resolved_key, timeout=15.0, max_retries=1)
+        # The SDK's own retry sleeps for several seconds on a rate limit. Switching models is faster.
+        self.client = Groq(
+            api_key=resolved_key, timeout=15.0, max_retries=0,
+            # Customers pause between messages, and the default drops idle connections after 5 seconds.
+            http_client=DefaultHttpxClient(limits=httpx.Limits(
+                max_connections=100, max_keepalive_connections=20, keepalive_expiry=120.0,
+            )),
+        )
         self.model = model or os.environ.get("GROQ_MODEL", DEFAULT_MODEL)
 
     def _call_with_fallback(self, **kwargs) -> Any:
         """Call Groq with one JSON recovery and one provider failover."""
-        from groq import APITimeoutError
+        from groq import APIConnectionError
 
         model = self.model
         json_retry = False
@@ -220,16 +226,25 @@ class GroqLLMClient(LLMClient):
         try:
             while True:
                 try:
-                    response = self.client.chat.completions.create(model=model, **kwargs)
+                    if model == FALLBACK_MODEL:
+                        # Last resort, so allow a retry. This model reasons before it answers, so leave
+                        # room for that or short replies come back empty.
+                        response = self.client.with_options(max_retries=1).chat.completions.create(
+                            **{**kwargs, "model": model, "reasoning_effort": "low",
+                               "max_tokens": kwargs.get("max_tokens", 0) + 250}
+                        )
+                    else:
+                        response = self.client.chat.completions.create(model=model, **kwargs)
                     return response
                 except Exception as exc:
                     status = getattr(exc, "status_code", None)
                     message = str(exc).lower()
                     unavailable = "model_not_found" in message or "decommissioned" in message
                     if model != FALLBACK_MODEL and (
-                        status in (404, 429, 503) or unavailable or isinstance(exc, APITimeoutError)
+                        status in (404, 429) or (status or 0) >= 500 or unavailable
+                        or isinstance(exc, APIConnectionError)
                     ):
-                        failover_reason = status or ("model_unavailable" if unavailable else "timeout")
+                        failover_reason = status or ("model_unavailable" if unavailable else "connection")
                         model = FALLBACK_MODEL
                         continue
                     if not json_retry and (
@@ -278,7 +293,7 @@ class GroqLLMClient(LLMClient):
             max_tokens=20,
         )
 
-        raw_label = resp.choices[0].message.content.strip().lower()
+        raw_label = (resp.choices[0].message.content or "").strip().lower()
         for label in labels:
             if label.lower() in raw_label:
                 return label
@@ -314,6 +329,18 @@ class GroqLLMClient(LLMClient):
 
         system_prompt = f"""You are an expert, stateful customer support agent for an e-commerce company.
 Your role is to reason through customer inquiries strictly according to company policies, conversation history, and verified order data.
+Today's date is {datetime.now(timezone.utc):%A, %B %d, %Y}.
+
+### How to Write `draft_response`:
+- These rules apply only when `action_type` is "answer". They never replace escalation: a furious or threatening customer goes to a person, so do not try to calm them down yourself.
+- Sound like a kind, capable person who takes ownership ("I'll", "I can"), not a form letter. Use plain words and 2-4 short sentences.
+- Answer the question the customer just asked first. For "why?" or "more detail", explain using the conversation history and order data.
+- Never repeat a sentence you already sent in this conversation. Add something new or say plainly that you have nothing further.
+- When an order is pending, late, missing or damaged, or the customer wants a refund, briefly acknowledge how that feels and apologize once, in words that fit their situation. Skip the apology for routine questions and good news.
+- For delivery timing: {SHIPPING_ESTIMATE}. Present this as typical, not promised, and say that no exact date is available.
+- Every number, timeframe and status must come from the policies, the order data, or this conversation. If it isn't there, say you don't have it. Don't guess what happens next, such as whether an order with a refund will still ship or when tracking will arrive.
+- You cannot monitor orders, follow up later, or contact anyone. Offer only a refund request, an address change on a pending order, or a report of a lost or damaged item.
+- Do not show internal field names, tool names, or your reasoning. Do not quote the full order ID back.
 
 ### Relevant Company Policies:
 {policies_text}
@@ -326,7 +353,6 @@ Your role is to reason through customer inquiries strictly according to company 
 - change_shipping_address(order_id: str, new_address: str): Change shipping destination (Allowed ONLY if order status is 'pending').
 - report_lost_package(order_id: str, notes: str): Flag package as lost for carrier investigation.
 - report_damaged_item(order_id: str, photo_provided: bool, notes: str): Submit a damaged-item claim. The application attaches the photo and the tool verifies it.
-- check_order_status(order_id: str): Query tracking information.
 
 ### Critical Multi-Turn Memory & Grounding Rules:
 1. **NEVER RE-ASK FOR KNOWN DATA**: If `Customer Order Context` above is not `None`, you ALREADY have the customer's `order_id`, `status`, `total_amount`, and `items`. NEVER ask the customer for their Order ID again. Use the `order_id` from `Customer Order Context` directly in your `tool_args` or `draft_response`.
@@ -335,12 +361,12 @@ Your role is to reason through customer inquiries strictly according to company 
    - If the customer asked for a refund/address change/damage claim in Turn 1, and in Turn 2 they provide their Order ID or photo, immediately execute the requested `tool_call` now that you have the missing piece.
    - If the customer asks for a refund without specifying a dollar amount, default `amount` to `total_amount` from `Customer Order Context`.
 3. **TOOL CALL**: Call an operational tool when the customer requests an actionable task and prerequisites are met:
-   - For refunds (non-damage): call `initiate_refund`.
+   - For refunds (non-damage): ALWAYS call `initiate_refund`, whatever the amount. The tool enforces the approval limits and sends large refunds to a supervisor itself, so never answer or escalate because of the amount.
    - For address changes: call `change_shipping_address`.
    - For lost packages: call `report_lost_package`.
    - For damaged items: ONLY call `report_damaged_item` if a photo is attached to the session AND an order is known. If the customer reports damage but HAS NOT provided a photo yet, set `action_type="answer"` and warmly ask for a photo. If they provided a photo but `Customer Order Context` is `None`, set `action_type="answer"` and ask for their Order ID. When a customer follows up on damage and both prerequisites are present, call the tool immediately. The tool performs verification and decides whether supervisor review is needed.
-4. **ANSWER**: If the customer asks an informational question or needs to provide missing required info (either Order ID when `Customer Order Context` is `None`, or a photo for a damage claim), set `action_type="answer"` and provide a warm, concise `draft_response`.
-5. **ESCALATE**: If the customer is furious, threatens legal action, or cannot be resolved under policy, set `action_type="escalate"`.
+4. **ANSWER**: If the customer asks an informational question or needs to provide missing required info (either Order ID when `Customer Order Context` is `None`, or a photo for a damage claim), set `action_type="answer"` and provide a warm, concise `draft_response`. `Customer Order Context` was read from the database for this message, so answer order status questions directly from it.
+5. **ESCALATE**: If the customer is furious, threatens legal action, or cannot be resolved under policy, set `action_type="escalate"`. A refund above the automatic limit is not a reason to escalate: call `initiate_refund`.
 
 You MUST reply with a valid JSON object matching this exact schema:
 {{
@@ -348,7 +374,7 @@ You MUST reply with a valid JSON object matching this exact schema:
   "rationale": "Brief explanation of your reasoning",
   "tool_name": "string or null",
   "tool_args": {{}},
-  "draft_response": "Polite draft response to the customer (required if action_type is answer)"
+  "draft_response": "Warm, specific reply to the customer (required if action_type is answer)"
 }}"""
 
         # Anchor the end of the user prompt so bare inputs (like "order_id <uuid>" or "yes")
@@ -356,7 +382,11 @@ You MUST reply with a valid JSON object matching this exact schema:
         user_prompt = (
             f"{message}\n\n"
             f"[IMPORTANT: Reply ONLY with a valid JSON object matching the schema. "
-            f"Do NOT write any conversational text outside the JSON object.]"
+            f"Do NOT write any conversational text outside the JSON object. "
+            f"If the customer is asking for a refund on a known order, the action is tool_call with "
+            f"initiate_refund, even when policy says a human must approve the amount. "
+            f"If the customer is furious or threatens legal action, a bad review or cancelling their account, "
+            f"the action is escalate, even if you don't know their order.]"
         )
 
         resp = self._call_with_fallback(
@@ -365,7 +395,7 @@ You MUST reply with a valid JSON object matching this exact schema:
                 {"role": "user", "content": user_prompt},
             ],
             response_format={"type": "json_object"},
-            temperature=0.1,
+            temperature=0.3,
             max_tokens=500,  # Increased from 350 so tool_args + rationale never truncate mid-JSON
         )
 

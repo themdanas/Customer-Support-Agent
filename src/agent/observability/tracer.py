@@ -29,18 +29,19 @@ def persist_turn_trace(conversation_id: str | None, trace: list[StepLog]) -> Non
             break
 
     try:
-        with get_connection_pool().connection(timeout=2) as conn, conn.transaction():
-            with conn.cursor() as cursor:
-                cursor.executemany(
-                    """
-                    INSERT INTO execution_traces
-                        (id, conversation_id, node_name, latency_ms, input_summary,
-                         output_summary, error, created_at)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-                    ON CONFLICT (id) DO NOTHING
-                    """,
-                    rows,
-                )
+        # One multi-row statement is atomic and takes a single round trip.
+        values = ", ".join(["(%s, %s, %s, %s, %s, %s, %s, %s)"] * len(rows))
+        with get_connection_pool().connection(timeout=2) as conn:
+            conn.execute(
+                f"""
+                INSERT INTO execution_traces
+                    (id, conversation_id, node_name, latency_ms, input_summary,
+                     output_summary, error, created_at)
+                VALUES {values}
+                ON CONFLICT (id) DO NOTHING
+                """,
+                [value for row in rows for value in row],
+            )
     except Exception as exc:
         if requires_postgres():
             raise
