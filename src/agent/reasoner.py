@@ -1,10 +1,17 @@
 from __future__ import annotations
+import re
 from typing import Optional, Any
 from src.agent.observability.logger import with_logging
 from src.agent.llm_client import LLMClient
 from src.agent.retrieval import _get_order_id_from_record
 from src.agent.state import (
     ActionType, ConversationStatus, EscalationPriority, EscalationRecord, ReasonerDecision,
+)
+
+
+LEGAL_THREAT_RE = re.compile(
+    r"\b(su(e|ing) (you|your|this company)|lawsuit|legal action|(my|a|an) (lawyer|attorney)|take you to court)\b",
+    re.IGNORECASE,
 )
 
 
@@ -74,19 +81,26 @@ def make_reasoner_node(llm: LLMClient):
             for c in state.get("policy_context", [])
         ]
 
-        try:
-            decision = llm.decide(
-                message=reasoner_input,
-                order_context=state.get("order_context"),
-                policy_context=policy_texts,
-                image_source=image_source,
+        last_message = messages[-1].get("content", "") if messages and isinstance(messages[-1], dict) else ""
+        if LEGAL_THREAT_RE.search(last_message):
+            # Legal threats always reach a person, whatever the model would have decided.
+            decision = ReasonerDecision(
+                action_type=ActionType.ESCALATE, rationale="Customer mentioned legal action.",
             )
-        except TypeError:
-            decision = llm.decide(
-                message=reasoner_input,
-                order_context=state.get("order_context"),
-                policy_context=policy_texts,
-            )
+        else:
+            try:
+                decision = llm.decide(
+                    message=reasoner_input,
+                    order_context=state.get("order_context"),
+                    policy_context=policy_texts,
+                    image_source=image_source,
+                )
+            except TypeError:
+                decision = llm.decide(
+                    message=reasoner_input,
+                    order_context=state.get("order_context"),
+                    policy_context=policy_texts,
+                )
 
         if decision.action_type == ActionType.ESCALATE:
             return {

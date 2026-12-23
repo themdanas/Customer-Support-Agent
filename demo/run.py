@@ -1,6 +1,7 @@
 """Launch the local demo with its own PostgreSQL database and synthetic fixtures."""
 from __future__ import annotations
 
+import argparse
 import getpass
 import json
 import os
@@ -34,6 +35,12 @@ def prepare_database() -> None:
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--live", action="store_true",
+        help="reply with Groq using GROQ_API_KEY from the environment or .env (default: offline mock replies)",
+    )
+    live = parser.parse_args().live
     supervisor_key = os.getenv("SUPPORT_DEMO_SUPERVISOR_KEY") or getpass.getpass("Choose a local supervisor key: ")
     if not supervisor_key.strip():
         raise SystemExit("A supervisor key is required.")
@@ -47,9 +54,9 @@ def main() -> None:
         "SUPPORT_AGENT_DEMO_ORIGIN": "http://127.0.0.1:5173",
         "SUPPORT_AGENT_REQUIRE_POSTGRES": "true",
         "LANGGRAPH_STRICT_MSGPACK": "true",
-        "GROQ_API_KEY": "",
-        "GROK_API_KEY": "",
     }
+    if not live:
+        api_env.update({"GROQ_API_KEY": "", "GROK_API_KEY": ""})
     # The browser receives only the customer credential for this isolated local demo.
     ui_env = {
         key: value for key, value in os.environ.items()

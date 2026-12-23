@@ -1,6 +1,7 @@
 from __future__ import annotations
 from typing import Any
 from src.agent.observability.logger import with_logging
+from src.agent.replies import pending_review_reply, reviewed_reply, tool_result_reply
 from src.agent.state import ActionType, ConversationStatus
 
 
@@ -47,6 +48,8 @@ def response_builder_node(state: dict) -> dict:
     # 1. Resumed from human supervisor approval flow
     if approval:
         approved = _get_val(approval, "approved", False)
+        if state.get("public_api"):
+            return _finalize(state, reviewed_reply(state, approved), ConversationStatus.RESOLVED)
         if approved:
             if action_result and _get_val(action_result, "refund_id"):
                 msg = "Your refund request has been approved by the supervisor."
@@ -54,10 +57,6 @@ def response_builder_node(state: dict) -> dict:
                 msg = "Your request has been reviewed and approved."
             return _finalize(state, msg, ConversationStatus.RESOLVED)
         else:
-            if state.get("public_api"):
-                return _finalize(
-                    state, "Your request was reviewed and declined.", ConversationStatus.RESOLVED,
-                )
             reason = _get_val(approval, "reason") or "Policy limit exceeded"
             msg = f"Your request was reviewed and could not be approved: {reason}."
             return _finalize(state, msg, ConversationStatus.RESOLVED)
@@ -72,24 +71,9 @@ def response_builder_node(state: dict) -> dict:
         if state.get("public_api"):
             if requires_escalation:
                 return _finalize(
-                    state, "Your request is pending supervisor review.", ConversationStatus.PENDING_APPROVAL,
+                    state, pending_review_reply(state), ConversationStatus.PENDING_APPROVAL,
                 )
-            tool_name = _get_val(action_result, "tool_name")
-            if success and tool_name == "check_order_status" and state.get("order_context"):
-                status = _get_val(state["order_context"], "status")
-                status = getattr(status, "value", status)
-                message = f"Your order is currently {status}."
-            elif success:
-                message = {
-                    "initiate_refund": "Your demo refund was recorded.",
-                    "intiate_refund": "Your demo refund was recorded.",
-                    "change_shipping_address": "Your demo shipping address was updated.",
-                    "report_damaged_item": "Your demo damage claim was verified.",
-                    "inspect_damage_photo": "Visible damage was verified in the photo.",
-                }.get(tool_name, "Your request was processed.")
-            else:
-                message = "I couldn't complete that request. Please check the details and try again."
-            return _finalize(state, message, ConversationStatus.RESOLVED)
+            return _finalize(state, tool_result_reply(state), ConversationStatus.RESOLVED)
 
         if requires_escalation:
             msg = f"Your request requires human approval: {escalation_reason or 'Policy threshold exceeded.'}"

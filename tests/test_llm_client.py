@@ -3,7 +3,7 @@ import os
 import pytest
 from unittest.mock import MagicMock, patch
 
-from src.agent.llm_client import MockLLMClient, GroqLLMClient, get_llm_client
+from src.agent.llm_client import FALLBACK_MODEL, MockLLMClient, GroqLLMClient, get_llm_client
 from src.agent.state import ActionType
 
 
@@ -29,7 +29,10 @@ def test_groq_client_initialization_with_env_key():
         with patch("groq.Groq") as mock_groq:
             client = GroqLLMClient()
             assert client is not None
-            mock_groq.assert_called_once_with(api_key="fake_test_key", timeout=15.0, max_retries=1)
+            mock_groq.assert_called_once()
+            settings = mock_groq.call_args.kwargs
+            assert settings["api_key"] == "fake_test_key"
+            assert (settings["timeout"], settings["max_retries"]) == (15.0, 0)
 
 
 def test_groq_client_structured_decision_parsing():
@@ -67,3 +70,20 @@ def test_groq_client_structured_decision_parsing():
             assert decision.tool_args["amount"] == 45.0
             assert decision.tool_args["order_id"] == "test-order-1"
 
+
+
+@pytest.mark.parametrize("status", [429, 500, 503])
+def test_groq_client_switches_model_without_waiting(status):
+    error = Exception("unavailable")
+    error.status_code = status
+    with patch.dict(os.environ, {"GROQ_API_KEY": "fake_test_key", "GROQ_MODEL": "primary"}):
+        with patch("groq.Groq") as mock_groq:
+            groq = mock_groq.return_value
+            groq.chat.completions.create.side_effect = error
+            fallback = groq.with_options.return_value.chat.completions.create
+            fallback.return_value.choices = [MagicMock(message=MagicMock(content="refund_request"))]
+
+            assert GroqLLMClient().classify_intent("refund", ["refund_request"]) == "refund_request"
+
+            assert groq.chat.completions.create.call_count == 1
+            assert fallback.call_args.kwargs["model"] == FALLBACK_MODEL

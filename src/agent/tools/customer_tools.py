@@ -1,25 +1,16 @@
 from __future__ import annotations
-import os
 from typing import Optional, Any
-import psycopg2
-import psycopg2.extras
+from psycopg.rows import dict_row
 
-DEFAULT_DB_URL = "postgresql://postgres:postgres@localhost:5432/support_agent"
-
-
-def _get_db_conn(database_url: Optional[str] = None):
-    url = database_url or os.environ.get("DATABASE_URL", DEFAULT_DB_URL)
-    return psycopg2.connect(url)
-
+from src.agent.persistence import get_connection_pool
 
 def get_customer_profile(customer_id: str) -> dict[str, Any] | None:
     """
     Fetches customer account details and lifetime statistics.
     Useful for customer verification and VIP/tier-based reasoning.
     """
-    conn = _get_db_conn()
-    try:
-        cur = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
+    with get_connection_pool().connection(timeout=5) as conn:
+        cur = conn.cursor(row_factory=dict_row)
         cur.execute(
             """
             SELECT 
@@ -42,8 +33,6 @@ def get_customer_profile(customer_id: str) -> dict[str, Any] | None:
         res = dict(row)
         res["lifetime_spend"] = float(res["lifetime_spend"])
         return res
-    finally:
-        conn.close()
 
 
 def get_customer_orders(customer_id: str, limit: int = 5) -> list[dict[str, Any]]:
@@ -51,9 +40,8 @@ def get_customer_orders(customer_id: str, limit: int = 5) -> list[dict[str, Any]
     Retrieves the customer's most recent orders sorted by placement date.
     Helps the agent disambiguate queries when the customer doesn't specify an order ID.
     """
-    conn = _get_db_conn()
-    try:
-        cur = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
+    with get_connection_pool().connection(timeout=5) as conn:
+        cur = conn.cursor(row_factory=dict_row)
         cur.execute(
             """
             SELECT 
@@ -77,8 +65,6 @@ def get_customer_orders(customer_id: str, limit: int = 5) -> list[dict[str, Any]
             d["total_amount"] = float(d["total_amount"])
             orders.append(d)
         return orders
-    finally:
-        conn.close()
 
 
 def get_ticket_count_for_order(order_id: str) -> int:
@@ -86,8 +72,7 @@ def get_ticket_count_for_order(order_id: str) -> int:
     Counts existing support tickets logged against a specific order.
     Directly feeds into repeat-contact escalation detection.
     """
-    conn = _get_db_conn()
-    try:
+    with get_connection_pool().connection(timeout=5) as conn:
         cur = conn.cursor()
         cur.execute(
             "SELECT COUNT(*) FROM support_tickets WHERE order_id = %s",
@@ -95,8 +80,6 @@ def get_ticket_count_for_order(order_id: str) -> int:
         )
         row = cur.fetchone()
         return row[0] if row else 0
-    finally:
-        conn.close()
 
 
 def check_repeat_contact_escalation(order_id: str) -> dict[str, Any]:
@@ -132,9 +115,8 @@ def create_support_ticket(
     """
     Logs a support ticket in the database to maintain audit trail and contact history.
     """
-    conn = _get_db_conn()
-    try:
-        cur = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
+    with get_connection_pool().connection(timeout=5) as conn:
+        cur = conn.cursor(row_factory=dict_row)
         cur.execute(
             """
             INSERT INTO support_tickets (customer_id, order_id, subject, status)
@@ -144,8 +126,5 @@ def create_support_ticket(
             (customer_id, order_id, subject, status),
         )
         row = cur.fetchone()
-        conn.commit()
         return dict(row)
-    finally:
-        conn.close()
 

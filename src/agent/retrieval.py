@@ -1,4 +1,5 @@
 from __future__ import annotations
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Optional, Any
 
@@ -44,6 +45,22 @@ def _get_order_status_from_record(order: Any) -> Optional[str]:
     return getattr(status, "value", str(status)) if status else None
 
 
+def _ticket_count(order_id: str) -> Optional[int]:
+    try:
+        from src.agent.tools.customer_tools import get_ticket_count_for_order
+        return get_ticket_count_for_order(order_id)
+    except Exception:
+        return None
+
+
+def _customer_profile(customer_id: str) -> Optional[dict]:
+    try:
+        from src.agent.tools.customer_tools import get_customer_profile
+        return get_customer_profile(customer_id)
+    except Exception:
+        return None
+
+
 def order_belongs_to_customer(order: Any, customer_id: Optional[str]) -> bool:
     owner = order.get("customer_id") if isinstance(order, dict) else getattr(order, "customer_id", None)
     return bool(customer_id and owner and str(owner).lower() == str(customer_id).lower())
@@ -87,13 +104,24 @@ def retrieval_node(state: dict) -> dict:
     target_order_id = explicit_order_id or pinned_order_id
     order = None
     lookup_error = None
+    customer_profile = state.get("customer_profile")
+
+    # Independent lookups run together, since each one is a round trip to the database.
+    with ThreadPoolExecutor(max_workers=3) as executor:
+        order_lookup = (
+            executor.submit(check_order_status, target_order_id) if target_order_id and customer_id else None
+        )
+        ticket_lookup = executor.submit(_ticket_count, target_order_id) if order_lookup else None
+        profile_lookup = (
+            executor.submit(_customer_profile, customer_id) if customer_profile is None and customer_id else None
+        )
 
     if target_order_id:
         if not customer_id:
             lookup_error = "Please select a customer account before I can verify this order."
         else:
             try:
-                order = check_order_status(target_order_id)
+                order = order_lookup.result()
             except Exception:
                 lookup_error = "I couldn't reach the order database. Please try again shortly."
             if not lookup_error and not order_belongs_to_customer(order, customer_id):
@@ -113,20 +141,15 @@ def retrieval_node(state: dict) -> dict:
     resolved_order_id = _get_order_id_from_record(order)
     ticket_count = 0
     if resolved_order_id:
-        try:
-            from src.agent.tools.customer_tools import get_ticket_count_for_order
-            ticket_count = get_ticket_count_for_order(resolved_order_id)
-        except Exception:
-            if resolved_order_id == verified_order_id:
-                ticket_count = state.get("ticket_count") or 0
+        ticket_count = (
+            ticket_lookup.result() if ticket_lookup and resolved_order_id == target_order_id
+            else _ticket_count(resolved_order_id)
+        )
+        if ticket_count is None:
+            ticket_count = (state.get("ticket_count") or 0) if resolved_order_id == verified_order_id else 0
 
-    customer_profile = state.get("customer_profile")
-    if customer_profile is None and customer_id:
-        try:
-            from src.agent.tools.customer_tools import get_customer_profile
-            customer_profile = get_customer_profile(customer_id)
-        except Exception:
-            customer_profile = None
+    if profile_lookup:
+        customer_profile = profile_lookup.result()
 
     # 3. Context-Aware Policy RAG Retrieval
     policy_context = list(state.get("policy_context") or [])

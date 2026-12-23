@@ -1,23 +1,16 @@
 from __future__ import annotations
-import os
 import re
 from datetime import datetime, timezone
 from typing import Optional, Any
-import psycopg2
-import psycopg2.extras
+from psycopg.rows import dict_row
+
+from src.agent.persistence import get_connection_pool
 
 AUTO_APPROVE_MAX_AMOUNT = 75.00
 AUTO_APPROVE_MAX_RATIO = 0.80
 
 UUID_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 UUID_DASH_TRANSLATION = str.maketrans("‐‑‒–—−", "------")
-
-DEFAULT_DB_URL = "postgresql://postgres:postgres@localhost:5432/support_agent"
-
-
-def _get_db_conn():
-    return psycopg2.connect(os.environ.get("DATABASE_URL", DEFAULT_DB_URL))
-
 
 def extract_order_id(message: str) -> str | None:
     match = UUID_RE.search(message.translate(UUID_DASH_TRANSLATION))
@@ -26,9 +19,8 @@ def extract_order_id(message: str) -> str | None:
 
 def check_order_status(order_id: str) -> dict | None:
     """Returns order record as a plain dict if found."""
-    conn = _get_db_conn()
-    try:
-        cur = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
+    with get_connection_pool().connection(timeout=5) as conn:
+        cur = conn.cursor(row_factory=dict_row)
         cur.execute(
             """
             SELECT order_id::text, customer_id::text, status, total_amount,
@@ -40,15 +32,12 @@ def check_order_status(order_id: str) -> dict | None:
         )
         row = cur.fetchone()
         return dict(row) if row else None
-    finally:
-        conn.close()
 
 
 def most_recent_order_for_customer(customer_id: str) -> dict | None:
     """Fallback lookup when the customer does not provide an explicit order ID."""
-    conn = _get_db_conn()
-    try:
-        cur = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
+    with get_connection_pool().connection(timeout=5) as conn:
+        cur = conn.cursor(row_factory=dict_row)
         cur.execute(
             """
             SELECT order_id::text, customer_id::text, status, total_amount,
@@ -62,8 +51,6 @@ def most_recent_order_for_customer(customer_id: str) -> dict | None:
         )
         row = cur.fetchone()
         return dict(row) if row else None
-    finally:
-        conn.close()
 
 
 def initiate_refund(order_id: str, amount: float, reason: str = "") -> dict[str, Any]:
@@ -73,10 +60,9 @@ def initiate_refund(order_id: str, amount: float, reason: str = "") -> dict[str,
     - Refund amount <= 80% of total order value
     Auto-approves if both conditions met; escalates to human approval otherwise.
     """
-    conn = _get_db_conn()
-    try:
-        conn.set_session(isolation_level="READ COMMITTED")
-        cur = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
+    with get_connection_pool().connection(timeout=5) as conn, conn.transaction():
+        conn.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+        cur = conn.cursor(row_factory=dict_row)
         # Serialize refund requests for this order through the existence check and insert.
         cur.execute(
             "SELECT total_amount, status FROM orders WHERE order_id = %s FOR UPDATE",
@@ -93,17 +79,19 @@ def initiate_refund(order_id: str, amount: float, reason: str = "") -> dict[str,
 
         cur.execute(
             """
-            SELECT 1 FROM refunds
+            SELECT status, amount FROM refunds
             WHERE order_id = %s AND status IN ('requested', 'approved', 'processed')
             LIMIT 1
             """,
             (order_id,),
         )
-        if row["status"] == "refunded" or cur.fetchone():
+        existing = cur.fetchone()
+        if row["status"] == "refunded" or existing:
+            detail = f"${existing['amount']:.2f}, status: {existing['status']}" if existing else "status: processed"
             return {
                 "tool_name": "initiate_refund",
                 "success": False,
-                "output": "A refund already exists for this order.",
+                "output": f"A refund already exists for this order ({detail}).",
                 "requires_escalation": False,
             }
 
@@ -124,7 +112,6 @@ def initiate_refund(order_id: str, amount: float, reason: str = "") -> dict[str,
             (order_id, amount, status, reason, processed_at),
         )
         refund_id = cur.fetchone()["refund_id"]
-        conn.commit()
 
         if auto_approved:
             return {
@@ -148,8 +135,6 @@ def initiate_refund(order_id: str, amount: float, reason: str = "") -> dict[str,
                 "escalation_reason": "; ".join(reasons),
                 "refund_id": str(refund_id),
             }
-    finally:
-        conn.close()
 
 
 def change_shipping_address(order_id: str, new_address: str) -> dict[str, Any]:
@@ -158,9 +143,8 @@ def change_shipping_address(order_id: str, new_address: str) -> dict[str, Any]:
     Address changes are allowed ONLY if order status is 'pending'.
     If order is already 'shipped' or 'delivered', policy prohibits modification.
     """
-    conn = _get_db_conn()
-    try:
-        cur = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
+    with get_connection_pool().connection(timeout=5) as conn:
+        cur = conn.cursor(row_factory=dict_row)
         cur.execute("SELECT status FROM orders WHERE order_id = %s", (order_id,))
         row = cur.fetchone()
         if row is None:
@@ -191,8 +175,6 @@ def change_shipping_address(order_id: str, new_address: str) -> dict[str, Any]:
                 ),
                 "requires_escalation": False,
             }
-    finally:
-        conn.close()
 
 
 def report_lost_package(order_id: str, notes: str = "") -> dict[str, Any]:
@@ -201,9 +183,8 @@ def report_lost_package(order_id: str, notes: str = "") -> dict[str, Any]:
     All lost package claims must be escalated to a human agent for carrier investigation
     rather than automatically refunded.
     """
-    conn = _get_db_conn()
-    try:
-        cur = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
+    with get_connection_pool().connection(timeout=5) as conn:
+        cur = conn.cursor(row_factory=dict_row)
         cur.execute("SELECT status FROM orders WHERE order_id = %s", (order_id,))
         row = cur.fetchone()
         if row is None:
@@ -221,8 +202,6 @@ def report_lost_package(order_id: str, notes: str = "") -> dict[str, Any]:
             "requires_escalation": True,
             "escalation_reason": "Lost package claim requires carrier investigation per shipping policy.",
         }
-    finally:
-        conn.close()
 
 
 def report_damaged_item(
@@ -266,9 +245,8 @@ def report_damaged_item(
                 "escalation_reason": "Vision verification unavailable; requires human inspection.",
             }
 
-    conn = _get_db_conn()
-    try:
-        cur = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
+    with get_connection_pool().connection(timeout=5) as conn:
+        cur = conn.cursor(row_factory=dict_row)
         cur.execute("SELECT status, delivered_at FROM orders WHERE order_id = %s", (order_id,))
         row = cur.fetchone()
         if row is None:
@@ -315,5 +293,3 @@ def report_damaged_item(
                 "requires_escalation": True,
                 "escalation_reason": "Damaged item reported > 14 days after delivery requires human review.",
             }
-    finally:
-        conn.close()
